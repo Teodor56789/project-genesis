@@ -1,6 +1,6 @@
-# Genesis Engine
+# Project Genesis
 
-A headless Rust simulation for Project Genesis. The first milestone is a 6.4 × 4.0 km watershed with a ridge, a river, a freshwater lake, a coastal shelf and a buried cave that connects to a spring. The terrain has one elevation per 100 m cell and distinct surface, subsurface, vapor and cave stores. The engine advances 15 simulated minutes per tick.
+Genesis Engine is the headless Rust simulation at the heart of Project Genesis. The first milestone is a 6.4 × 4.0 km watershed with a ridge, a river, a freshwater lake, a coastal shelf and a buried cave that connects to a spring. The terrain has one elevation per 100 m cell and distinct surface, subsurface, vapor and cave stores. The engine advances 15 simulated minutes per tick.
 
 Genesis explores how an original planet and its life could evolve through local physical and biological rules. The watershed is its first runnable world. The simulation library has no rendering or Windows dependencies. The engine runs independently of its read-only checkpoint inspector, and the resource-limited runner uses Windows APIs. The [evolving planet design](WORLD_DYNAMICS.md) describes the longer-term work.
 
