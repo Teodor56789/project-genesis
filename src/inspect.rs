@@ -1,0 +1,2032 @@
+use std::collections::BinaryHeap;
+use std::ffi::OsString;
+use std::io::{self, BufWriter, Write};
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use genesis_engine::atmosphere::GAS_NAMES;
+use genesis_engine::basins;
+use genesis_engine::checkpoint;
+use genesis_engine::world::{
+    CAVE, CELL_METRES, CellBudget, FLUX_NAMES, GROUND, HEIGHT, LifeEvent, MINUTES_PER_TICK, Region,
+    SPRING_OUTLET, SURFACE, TICKS_PER_DAY, WET, WIDTH, Water, World, gravity, index,
+};
+
+use crate::{DEFAULT_BUSY_CPU_PERCENT, host, usage};
+
+const FRESH_SALINITY_LIMIT: f64 = 0.5;
+
+fn read_station(
+    x: Option<OsString>,
+    y: Option<OsString>,
+    format: &str,
+) -> io::Result<(usize, usize)> {
+    let coordinate = |arg: Option<OsString>, limit| {
+        arg.and_then(|value| value.to_str()?.parse::<usize>().ok())
+            .filter(|&value| value < limit)
+            .ok_or_else(|| usage(&format!("{format} needs complete, in-grid X Y coordinates")))
+    };
+    Ok((coordinate(x, WIDTH)?, coordinate(y, HEIGHT)?))
+}
+
+pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let format = args.next();
+    let format = format
+        .as_deref()
+        .map(|value| value.to_str().unwrap_or_default());
+    if format == Some("--html") {
+        let destination = args
+            .next()
+            .ok_or_else(|| usage("--html needs a new output file"))?;
+        if args.next().is_some() {
+            return Err(usage("too many inspect arguments"));
+        }
+        return crate::overview::export(&checkpoint::load(path)?, Path::new(&destination));
+    }
+    if format == Some("--basin-changes") {
+        let later = args
+            .next()
+            .ok_or_else(|| usage("--basin-changes needs a later checkpoint"))?;
+        if args.next().is_some() {
+            return Err(usage("too many inspect arguments"));
+        }
+        return basin_changes_csv(
+            &checkpoint::load(path)?,
+            &checkpoint::load(Path::new(&later))?,
+        );
+    }
+    if let Some(format @ "--fresh-route") = format {
+        let start = read_station(args.next(), args.next(), format)?;
+        let end = read_station(args.next(), args.next(), format)?;
+        if args.next().is_some() {
+            return Err(usage("--fresh-route expects exactly two X Y stations"));
+        }
+        return fresh_route_csv(&checkpoint::load(path)?, start, end);
+    }
+    if let Some(format @ ("--cell-series" | "--wet-path-series")) = format {
+        let positive = |arg: Option<OsString>| {
+            arg.and_then(|value| value.to_str()?.parse::<u64>().ok())
+                .filter(|&value| value > 0)
+        };
+        let ticks = positive(args.next())
+            .ok_or_else(|| usage(&format!("{format} needs positive TICKS")))?;
+        let stride =
+            positive(args.next()).ok_or_else(|| usage(&format!("{format} needs positive STEP")))?;
+        let mut stations = Vec::new();
+        while let Some(x) = args.next() {
+            stations.push(read_station(Some(x), args.next(), format)?);
+        }
+        if stations.is_empty() {
+            return Err(usage(&format!("{format} needs at least one X Y station")));
+        }
+        if format == "--wet-path-series" {
+            let [start, end] = stations.as_slice() else {
+                return Err(usage("--wet-path-series expects exactly two X Y stations"));
+            };
+            return wet_path_series_csv(checkpoint::load(path)?, ticks, stride, *start, *end);
+        }
+        return cell_series_csv(checkpoint::load(path)?, ticks, stride, &stations);
+    }
+    if let Some(format @ ("--water-series" | "--flow-series" | "--bank-series")) = format {
+        let days = args
+            .next()
+            .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
+            .filter(|&days| days > 0)
+            .ok_or_else(|| usage(&format!("{format} needs a positive number of days")))?;
+        let section = if format == "--flow-series" {
+            Some(FlowSection::read(&mut args)?)
+        } else {
+            None
+        };
+        let (x, y) = if format == "--water-series"
+            && let Some(first_x) = args.next()
+        {
+            let (min_x, min_y) = read_station(Some(first_x), args.next(), format)?;
+            let (max_x, max_y) = read_station(args.next(), args.next(), format)?;
+            if min_x > max_x || min_y > max_y {
+                return Err(usage("--water-series bounds must be in increasing order"));
+            }
+            (min_x..=max_x, min_y..=max_y)
+        } else {
+            (0..=WIDTH - 1, 0..=HEIGHT - 1)
+        };
+        if args.next().is_some() {
+            return Err(usage("too many inspect arguments"));
+        }
+        let world = checkpoint::load(path)?;
+        return match section {
+            Some(section) => flow_series_csv(world, days, section),
+            None if format == "--bank-series" => bank_series_csv(world, days),
+            None => water_series_csv(world, days, x, y),
+        };
+    }
+    let layer = match format {
+        None | Some("--csv" | "--budget" | "--events" | "--basins") => None,
+        Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
+        _ => {
+            return Err(usage(
+                "inspect accepts --map, --csv, --budget, --cell-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+            ));
+        }
+    };
+    if args.next().is_some() {
+        return Err(usage("too many inspect arguments"));
+    }
+
+    let world = checkpoint::load(path)?;
+    match format {
+        Some("--csv") => return csv(&world),
+        Some("--budget") => return budget_csv(world),
+        Some("--events") => return events_csv(world),
+        Some("--basins") => return basins_csv(&world),
+        _ => (),
+    }
+    describe(&world);
+    if let Some(layer) = layer {
+        map(&world, layer, &mut io::stdout().lock())?;
+    }
+    Ok(())
+}
+
+pub fn watch(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let layer = Layer::read(args.next())?;
+    if args.next().is_some() {
+        return Err(usage("watch accepts one map layer"));
+    }
+
+    let mut previous_tick = None;
+    let mut previous_ruptures = None;
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "Watching {}. Checkpoint updates appear here. Ctrl+C closes the view.",
+        path.display()
+    )?;
+    loop {
+        let world = checkpoint::load(path)?;
+        let tick = world.tick();
+        if previous_tick != Some(tick) {
+            writeln!(
+                out,
+                "Tick {tick} | day {} | light {:.3} | population {} | births {} | deaths {} | mutated offspring {}",
+                tick / TICKS_PER_DAY,
+                world.light(),
+                world.population().len(),
+                world.births(),
+                world.deaths(),
+                world.mutations()
+            )?;
+            if let Some(crust) = world.crust()
+                && previous_ruptures != Some(crust.rupture_count)
+            {
+                if crust.rupture_count > 0 {
+                    writeln!(
+                        out,
+                        "Fault ruptures {} | last rupture tick {}",
+                        crust.rupture_count, crust.last_rupture_tick
+                    )?;
+                }
+                previous_ruptures = Some(crust.rupture_count);
+            }
+            if let Some(layer) = layer {
+                map(&world, layer, &mut out)?;
+            }
+            out.flush()?;
+            previous_tick = Some(tick);
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Layer {
+    Water,
+    Salt,
+    Cave,
+    Life,
+    Terrain,
+    Plants,
+    Heat,
+    Ice,
+}
+
+impl Layer {
+    fn read(arg: Option<OsString>) -> io::Result<Option<Self>> {
+        let arg = arg
+            .as_deref()
+            .map(|value| value.to_str().unwrap_or_default());
+        match arg {
+            None => Ok(None),
+            Some("water") => Ok(Some(Self::Water)),
+            Some("salt") => Ok(Some(Self::Salt)),
+            Some("cave") => Ok(Some(Self::Cave)),
+            Some("life") => Ok(Some(Self::Life)),
+            Some("terrain") => Ok(Some(Self::Terrain)),
+            Some("plants") => Ok(Some(Self::Plants)),
+            Some("heat") => Ok(Some(Self::Heat)),
+            Some("ice") => Ok(Some(Self::Ice)),
+            _ => Err(usage(
+                "map layer must be water, salt, cave, life, terrain, plants, heat, or ice",
+            )),
+        }
+    }
+}
+
+fn map(world: &World, layer: Layer, out: &mut impl Write) -> io::Result<()> {
+    let vegetation = world.vegetation();
+    let heat = world.heat();
+    let ice = world.ice();
+    let legend = match layer {
+        Layer::Water => "Water    . dry   : wet land   r river   L lake   ~ coast",
+        Layer::Salt => "Salinity . dry   f <0.5   b 0.5–25   s 25–40   ! ≥40 kg/m³",
+        Layer::Cave => {
+            "Cave     . rock   o dry void   ~ free water   # pressurized   + spring outlet"
+        }
+        Layer::Life => "Life     . empty   f optimum <0.5   b 0.5–25   s ≥25 kg/m³",
+        Layer::Terrain => {
+            "Terrain  v down ≥1 m   - down ≥1 cm   . unchanged within 1 cm   + up ≥1 cm   ^ up ≥1 m"
+        }
+        Layer::Plants if vegetation.is_none() => {
+            return writeln!(out, "Vegetation is inactive in this checkpoint.");
+        }
+        Layer::Plants => "Plants   . <0.5%   : 0.5–10%   + 10–30%   # ≥30% cover",
+        Layer::Heat if heat.is_none() => {
+            return writeln!(out, "Heat is inactive in this checkpoint.");
+        }
+        Layer::Heat => "Heat     * <0°C   1 0–10°C   2 10–20°C   3 20–30°C   4 ≥30°C surface",
+        Layer::Ice if ice.is_none() => return writeln!(out, "Ice is inactive in this checkpoint."),
+        Layer::Ice => "Ice      . <0.1 mm   : 0.1–1 mm   + 1–10 mm   # ≥10 mm water equivalent",
+    };
+    writeln!(out, "{legend}")?;
+    let mut life = [None; WIDTH * HEIGHT];
+    for organism in world.population() {
+        life[organism.cell] = Some(organism.genome.salt_optimum);
+    }
+    for y in 0..HEIGHT {
+        let row: String = (0..WIDTH)
+            .map(|x| {
+                let i = index(x, y);
+                let tile = world.terrain()[i];
+                let surface = world.water()[i][SURFACE];
+                match layer {
+                    Layer::Water if tile.surface_depth(surface.depth) < WET => '.',
+                    Layer::Water => match tile.region {
+                        Region::Hills => ':',
+                        Region::River => 'r',
+                        Region::Lake => 'L',
+                        Region::Coast => '~',
+                    },
+                    Layer::Salt if tile.surface_depth(surface.depth) < WET => '.',
+                    Layer::Salt => {
+                        let salinity = surface.salinity();
+                        if salinity >= 40.0 {
+                            '!'
+                        } else {
+                            salt_symbol(salinity)
+                        }
+                    }
+                    Layer::Cave if i == SPRING_OUTLET => '+',
+                    Layer::Cave => match tile.cave_roof {
+                        None => '.',
+                        Some(_) if world.water()[i][CAVE].depth == 0.0 => 'o',
+                        Some(roof)
+                            if tile
+                                .cave_head(world.water()[i][CAVE].depth)
+                                .unwrap_or_default()
+                                > roof =>
+                        {
+                            '#'
+                        }
+                        Some(_) => '~',
+                    },
+                    Layer::Life => life[i].map_or('.', salt_symbol),
+                    Layer::Terrain => {
+                        let change = tile.bed - tile.founding_bed;
+                        if change <= -1.0 {
+                            'v'
+                        } else if change <= -0.01 {
+                            '-'
+                        } else if change >= 1.0 {
+                            '^'
+                        } else if change >= 0.01 {
+                            '+'
+                        } else {
+                            '.'
+                        }
+                    }
+                    Layer::Plants => band_symbol(
+                        vegetation.expect("active vegetation layer").cells()[i].cover(),
+                        [0.005, 0.10, 0.30],
+                        ['.', ':', '+', '#'],
+                    ),
+                    Layer::Heat => {
+                        let temperature = heat.expect("active heat layer").columns()[i].soil_k()[0];
+                        if temperature >= 303.15 {
+                            '4'
+                        } else {
+                            band_symbol(temperature, [273.15, 283.15, 293.15], ['*', '1', '2', '3'])
+                        }
+                    }
+                    Layer::Ice => band_symbol(
+                        ice.expect("active ice layer").depth(i),
+                        [0.0001, 0.001, 0.01],
+                        ['.', ':', '+', '#'],
+                    ),
+                }
+            })
+            .collect();
+        writeln!(out, "{row}")?;
+    }
+    Ok(())
+}
+
+fn band_symbol(value: f64, cuts: [f64; 3], symbols: [char; 4]) -> char {
+    symbols[cuts.partition_point(|&cut| value >= cut)]
+}
+
+fn salt_symbol(value: f64) -> char {
+    if value < 0.5 {
+        'f'
+    } else if value < 25.0 {
+        'b'
+    } else {
+        's'
+    }
+}
+
+pub fn describe(world: &World) {
+    let area = CELL_METRES.powi(2);
+    let inventory = world.inventory();
+    let initial = world.initial_inventory();
+    println!(
+        "Watershed {WIDTH} × {HEIGHT}, {:.0} m cells, {:.3} m/s² gravity, {MINUTES_PER_TICK} min/tick.",
+        CELL_METRES,
+        gravity()
+    );
+    if let Some(seed) = world.terrain_seed() {
+        println!("Seeded terrain | seed {seed}");
+    }
+    if world.has_tributary_terrain() {
+        println!("Terrain includes a second headwater valley upstream of the lake.");
+    }
+    if world.has_estuary_terrain() {
+        println!("Terrain includes an inland coastal inlet connected to the eastern shelf.");
+    }
+    if world.has_unconfined_groundwater() {
+        println!(
+            "Groundwater | lateral flow responds to saturated thickness and local conductivity"
+        );
+    }
+    if world.has_density_groundwater() {
+        println!("Groundwater pressure along aquifer faces responds to salinity.");
+    }
+    if world.has_seeded_aquifer() {
+        println!("Aquifer thickness varies across the seeded terrain.");
+    }
+    if world.has_bank_storage() {
+        println!("Groundwater and surface water exchange across exposed banks as levels change.");
+    } else if world.has_bank_seepage() {
+        println!("Groundwater can emerge across exposed banks into lower surface cells.");
+    }
+    if world.has_inset_channels() {
+        println!("Upstream river cells use inset channel storage and hydraulic depth.");
+    }
+    println!(
+        "Day {} | light {:.3} | population {} | births {} | deaths {} | mutated offspring {} | highest living generation {}",
+        world.tick() / TICKS_PER_DAY,
+        world.light(),
+        world.population().len(),
+        world.births(),
+        world.deaths(),
+        world.mutations(),
+        world
+            .population()
+            .iter()
+            .map(|organism| organism.generation)
+            .max()
+            .unwrap_or_default()
+    );
+    if world.has_seasons() {
+        use genesis_engine::solar::{LATITUDE_DEGREES, YEAR_DAYS, daylight_hours, declination};
+        println!(
+            "Sun | {:.1}° N latitude | {:.2}° declination | {:.2} h daylight | day {:.2} of a {YEAR_DAYS}-day year",
+            LATITUDE_DEGREES,
+            declination(world.tick()).to_degrees(),
+            daylight_hours(world.tick()),
+            (world.tick() % genesis_engine::solar::YEAR_TICKS) as f64 / TICKS_PER_DAY as f64
+        );
+    }
+    println!(
+        "Water {:.3} m³ (drift {:+.3e} m³) | salt {:.3} kg (drift {:+.3e} kg)",
+        inventory.depth * area,
+        (inventory.depth - initial.depth) * area,
+        inventory.salt * area,
+        (inventory.salt - initial.salt) * area
+    );
+    if world.has_nutrient_cycle() {
+        println!(
+            "Nutrient {:.6} kg (drift {:+.3e} kg), {:.6} kg in living tissue",
+            inventory.nutrient * area,
+            (inventory.nutrient - initial.nutrient) * area,
+            world
+                .population()
+                .iter()
+                .map(|organism| organism.nutrient)
+                .sum::<f64>()
+                * area
+        );
+    }
+    for (layer, name) in ["surface", "ground", "vapor", "cave"].iter().enumerate() {
+        let store = world
+            .water()
+            .iter()
+            .fold(Water::default(), |total, layers| Water {
+                depth: total.depth + layers[layer].depth,
+                salt: total.salt + layers[layer].salt,
+                nutrient: total.nutrient + layers[layer].nutrient,
+            });
+        println!(
+            "  {name:>8}  {:>14.3} m³  {:>14.3} kg salt",
+            store.depth * area,
+            store.salt * area
+        );
+    }
+    if let Some(geo) = world.geomorphology() {
+        let max_change = world
+            .terrain()
+            .iter()
+            .map(|tile| (tile.bed - tile.founding_bed).abs())
+            .fold(0.0, f64::max);
+        println!(
+            "Sediment {:.6} m³ | eroded {:.6} m³ | deposited {:.6} m³ | transported {:.6} m³ | maximum elevation change {:.6} m",
+            geo.inventory() * area,
+            geo.eroded * area,
+            geo.deposited * area,
+            geo.transported * area,
+            max_change
+        );
+        if geo.has_erodible_deposits() {
+            println!("Flow can scour newly accumulated sediment faster than founding soil.");
+        }
+        if geo.coarse_cells().is_some() {
+            println!("Fine and coarse sediment settle and entrain separately.");
+        }
+    }
+    if world
+        .vegetation()
+        .is_some_and(genesis_engine::canopy::CanopyField::has_dispersal)
+    {
+        println!("Rooted vegetation can spread into suitable neighboring cells.");
+    }
+    if world.has_thermal_condensation() {
+        println!("Condensation uses lower-air temperature and returns latent heat to the air.");
+    }
+    if world.air_motion().is_some() {
+        println!("Air motion | pressure-driven lower winds on the 800 m grid");
+    }
+    if world
+        .air_motion()
+        .is_some_and(|motion| motion.transports_heat())
+    {
+        println!("Air motion carries sensible heat as well as vapor.");
+    }
+    if world
+        .air_motion()
+        .is_some_and(|motion| motion.transports_dry_gases())
+    {
+        println!("Air motion carries nitrogen, oxygen, and carbon dioxide.");
+    }
+    if world
+        .air_motion()
+        .is_some_and(|motion| motion.circulates_vapor())
+    {
+        println!("Lower-air convergence lifts moisture and drives an opposing upper return flow.");
+    }
+    if let Some(upper) = world.heat().and_then(|heat| heat.upper_vapor_m()) {
+        println!(
+            "Upper-air vapor | stored {:.3} m³ water equivalent",
+            upper.iter().sum::<f64>() * area
+        );
+    }
+    if let Some(clouds) = world.heat().and_then(|heat| heat.clouds()) {
+        let liquid = clouds.iter().map(|cloud| cloud.liquid_m).sum::<f64>() * area;
+        let (coldest, warmest) = clouds.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(coldest, warmest), cloud| {
+                (
+                    coldest.min(cloud.temperature_k),
+                    warmest.max(cloud.temperature_k),
+                )
+            },
+        );
+        println!(
+            "Upper clouds | stored {liquid:.3} m³ liquid water | air {coldest:.2}–{warmest:.2} K"
+        );
+    }
+    if world.heat().is_some_and(|heat| heat.has_cloud_shading()) {
+        println!("Cloud liquid reflects a share of incoming sunlight.");
+    }
+    if world.heat().is_some_and(|heat| heat.has_cloud_infrared()) {
+        println!("Clouds exchange infrared energy with the surface and sky.");
+    }
+    if let Some(air) = world.heat().and_then(|heat| heat.regional_air()) {
+        println!(
+            "Regional upper air | {:.2} K | {:.3} m³ total water equivalent",
+            air.cloud.temperature_k,
+            air.water_inventory() * area
+        );
+    }
+    if world.heat().is_some_and(|heat| heat.has_rain_recycling()) {
+        println!("Falling upper-layer rain can evaporate into unsaturated lower air.");
+    }
+    if world
+        .heat()
+        .is_some_and(|heat| heat.has_finite_rain_evaporation())
+    {
+        println!("Below-cloud rain evaporation is limited by drop fall time.");
+    }
+    if let Some(slope) = world.landslides() {
+        println!(
+            "Slopes | transfers {} | displaced soil {:.3} m³ | drained pore water {:.3} m³",
+            slope.transfers,
+            slope.sediment_depth * area,
+            slope.pore_water_depth * area
+        );
+        if world.has_root_stability() {
+            println!("Slope resistance includes root cohesion from live cover.");
+        }
+    }
+    if let Some(cover) = world.vegetation() {
+        let area_equivalent = cover.cells().iter().map(|cell| cell.cover()).sum::<f64>() * area;
+        println!(
+            "Canopy | cover area equivalent {area_equivalent:.2} m² | living {:.3} mol C | litter {:.3} mol C | net organic carbon {:+.3} mol",
+            cover
+                .cells()
+                .iter()
+                .map(|cell| cell.live_moles_m2)
+                .sum::<f64>()
+                * area,
+            cover
+                .cells()
+                .iter()
+                .map(|cell| cell.litter_moles_m2)
+                .sum::<f64>()
+                * area,
+            cover.net_organic() * area
+        );
+    }
+    if let Some(air) = world.atmosphere() {
+        let dry = air.air_inventory();
+        let total = dry.iter().sum::<f64>();
+        let mut inventory = world.gas_inventory().expect("atmospheric inventory");
+        let mut expected = air.founding_inventory();
+        if let Some(volcano) = world.volcanism() {
+            expected[2] += volcano.atmospheric_co2_moles_per_m2();
+        }
+        if let Some(cover) = world.vegetation() {
+            let net = cover.net_organic();
+            expected[1] += net;
+            expected[2] -= net;
+        }
+        if let Some(karst) = world.karst() {
+            expected[2] += karst.initial_calcite_mol_m2;
+            inventory[2] += karst.carbon_stock();
+        }
+        println!("Atmosphere (dry mole fractions)");
+        for (gas, name) in GAS_NAMES.iter().enumerate() {
+            println!(
+                "  {name:>3} {:.9}% | system balance error {:+.3e} mol | absorbed {:.3} mol | released {:.3} mol",
+                100.0 * dry[gas] / total,
+                (inventory[gas] - expected[gas]) * area,
+                air.absorbed[gas] * area,
+                air.released[gas] * area
+            );
+        }
+    }
+    if let Some(crust) = world.crust() {
+        let maximum = world
+            .terrain()
+            .iter()
+            .map(|tile| tile.rock_offset.abs())
+            .fold(0.0, f64::max);
+        println!(
+            "Crust | fault trace x={} | ruptures {} | last rupture tick {} | cumulative scalar moment {:.6e} N·m | maximum rock displacement {:.6} m",
+            crust.trace_x,
+            crust.rupture_count,
+            crust.last_rupture_tick,
+            crust.scalar_moment_nm,
+            maximum
+        );
+    }
+    if let Some(volcano) = world.volcanism() {
+        let chamber = volcano.magma().thermal_state();
+        println!(
+            "Magma | vent ({}, {}) | {:.2} K | melt fraction {:.6} | extrusion steps {} | last extrusion tick {} | deposited rock {:.3} m³ | volcanic CO₂ {:.3} mol",
+            volcano.vent % WIDTH,
+            volcano.vent / WIDTH,
+            chamber.temperature_k,
+            chamber.melt_fraction,
+            volcano.extrusion_steps,
+            volcano.last_extrusion_tick,
+            volcano.magma().deposit_volume_m3(),
+            volcano.atmospheric_co2_moles_per_m2() * area
+        );
+    }
+    if let Some(lava) = world.lava() {
+        println!(
+            "Lava flow | {} cells with deposits at least 1 mm | {:.3} kg moved across cells | {:.5e} J released to surroundings",
+            lava.cells()
+                .iter()
+                .filter(|cell| cell.thickness_m() >= 0.001)
+                .count(),
+            lava.moved_kg(),
+            lava.exported_heat_j()
+        );
+    }
+    if let Some(pool) = world.offshore() {
+        println!(
+            "Offshore | head {:+.3} m | stored {:.3} m³ | salinity {:.6} kg/m³ | shoreward {:.3} m³ | seaward {:.3} m³",
+            pool.head_m(world.tick()),
+            pool.water.depth * area,
+            pool.water.salinity(),
+            pool.gross_inflow.depth * area,
+            pool.gross_outflow.depth * area
+        );
+    }
+    if let Some(heat) = world.heat() {
+        let (low, high) = heat
+            .columns()
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), column| {
+                (low.min(column.air_k), high.max(column.air_k))
+            });
+        let inventory = world.heat_inventory().expect("thermal inventory");
+        println!(
+            "Heat | air {:.2}–{:.2} K | external energy {:+.4e} J | balance error {:+.3e} J",
+            low,
+            high,
+            heat.external_j_m2 * area,
+            (inventory - heat.initial_j_m2 - heat.external_j_m2) * area
+        );
+    }
+    if let Some(ice) = world.ice() {
+        println!(
+            "Ice | stored {:.6} m³ water equivalent | froze {:.6} m³ | melted {:.6} m³",
+            ice.inventory() * area,
+            ice.frozen_m * area,
+            ice.melted_m * area
+        );
+    }
+    if let Some(karst) = world.karst() {
+        let [carbon, calcium, _] = karst.solute_inventory();
+        println!(
+            "Karst | dissolved {:.3} mol calcite | precipitated {:.3} mol | aqueous carbonate carbon {:.3} mol | aqueous calcium {:.3} mol",
+            karst.dissolved_mol_m2 * area,
+            karst.precipitated_mol_m2 * area,
+            carbon * area,
+            calcium * area,
+        );
+    }
+    if world.has_greenhouse() {
+        let air = world.atmosphere().expect("greenhouse atmosphere");
+        let count = world.terrain().len();
+        let perturbation = (0..count)
+            .map(|i| genesis_engine::greenhouse::longwave_adjustment_w_m2(air.cell(i).air))
+            .sum::<f64>()
+            / count as f64;
+        println!("Greenhouse | mean longwave adjustment {perturbation:+.4} W/m²");
+    }
+    println!("Cumulative transfers since founding");
+    for (name, flux) in FLUX_NAMES.iter().zip(world.fluxes()) {
+        if world.has_nutrient_cycle() {
+            println!(
+                "  {name:>15}  {:>14.3} m³  {:>14.3} kg salt  {:>12.3} kg nutrient",
+                flux.depth * area,
+                flux.salt * area,
+                flux.nutrient * area
+            );
+        } else {
+            println!(
+                "  {name:>15}  {:>14.3} m³  {:>14.3} kg salt",
+                flux.depth * area,
+                flux.salt * area
+            );
+        }
+    }
+}
+
+fn csv(world: &World) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    let nutrients = world.has_nutrient_cycle();
+    let geomorphology = world.geomorphology();
+    let atmosphere = world.atmosphere();
+    let crust = world.crust();
+    let has_volcanism = world.volcanism().is_some();
+    write!(
+        out,
+        "tick,x,y,region,elevation_m,surface_depth_m,surface_salt_kg_m2,surface_salinity_kg_m3,ground_water_equivalent_m,ground_head_m,ground_salt_kg_m2,vapor_water_equivalent_m,cave_floor_m,cave_roof_m,cave_depth_m,cave_head_m,cave_water_equivalent_m,cave_salt_kg_m2,id,parent,generation,age_ticks,energy,salt_optimum,affinity,motility"
+    )?;
+    if nutrients {
+        write!(out, ",organism_nutrient_kg,surface_nutrient_kg_m2")?;
+    }
+    if geomorphology.is_some() {
+        write!(
+            out,
+            ",founding_elevation_m,elevation_change_m,bed_sediment_m,suspended_sediment_m"
+        )?;
+        if geomorphology
+            .and_then(genesis_engine::geomorphology::Geomorphology::coarse_cells)
+            .is_some()
+        {
+            write!(
+                out,
+                ",fine_bed_m,fine_suspended_m,coarse_bed_m,coarse_suspended_m"
+            )?;
+        }
+    }
+    if atmosphere.is_some() {
+        write!(
+            out,
+            ",air_pressure_pa,wet_n2_fraction,wet_o2_fraction,wet_co2_fraction,water_vapor_fraction,surface_dissolved_n2_mol_m2,surface_dissolved_o2_mol_m2,surface_dissolved_co2_mol_m2"
+        )?;
+    }
+    if crust.is_some() {
+        write!(out, ",fault_rock_offset_m")?;
+    }
+    if has_volcanism {
+        write!(out, ",volcanic_rock_height_m")?;
+    }
+    let lava = world.lava();
+    if lava.is_some() {
+        write!(out, ",lava_temperature_k")?;
+    }
+    let vegetation = world.vegetation();
+    if vegetation.is_some() {
+        write!(out, ",canopy_fraction,live_canopy_mol_m2,litter_mol_m2")?;
+    }
+    let heat = world.heat();
+    let humidity = world.has_thermal_condensation();
+    let motion = world.air_motion();
+    let upper = heat.and_then(|heat| heat.upper_vapor_m());
+    let clouds = heat.and_then(|heat| heat.clouds());
+    let cloud_shading = heat.filter(|heat| heat.has_cloud_shading());
+    let cloud_infrared = heat.filter(|heat| heat.has_cloud_infrared());
+    if heat.is_some() {
+        write!(
+            out,
+            ",air_temp_k,surface_temp_k,soil_2_temp_k,soil_3_temp_k,soil_4_temp_k"
+        )?;
+    }
+    if humidity {
+        write!(
+            out,
+            ",air_saturation_water_equivalent_m,air_relative_humidity"
+        )?;
+    }
+    if motion.is_some() {
+        write!(out, ",air_effective_depth_m,wind_east_m_s,wind_south_m_s")?;
+    }
+    if upper.is_some() {
+        write!(out, ",upper_vapor_water_equivalent_m")?;
+    }
+    if clouds.is_some() {
+        write!(
+            out,
+            ",upper_air_temperature_k,upper_cloud_water_equivalent_m"
+        )?;
+    }
+    if cloud_shading.is_some() {
+        write!(out, ",cloud_shortwave_transmission")?;
+    }
+    if cloud_infrared.is_some() {
+        write!(out, ",cloud_infrared_emissivity")?;
+    }
+    let ice = world.ice();
+    if ice.is_some() {
+        write!(out, ",ice_water_equivalent_m")?;
+    }
+    let radiative_air = atmosphere.filter(|_| world.has_greenhouse());
+    if radiative_air.is_some() {
+        write!(out, ",co2_longwave_adjustment_w_m2")?;
+    }
+    let karst = world.karst();
+    if karst.is_some() {
+        write!(
+            out,
+            ",karst_dissolved_wall_volume_m3,cave_calcium_mol_m2,surface_calcium_mol_m2,cave_ph,cave_calcite_saturation_ratio"
+        )?;
+    }
+    if world.has_weather() {
+        write!(
+            out,
+            ",east_vapor_drift_fraction_per_tick,south_vapor_drift_fraction_per_tick"
+        )?;
+    }
+    if world.has_unconfined_groundwater() {
+        write!(
+            out,
+            ",saturated_ground_depth_m,horizontal_conductivity_ratio"
+        )?;
+    }
+    if world.has_seeded_aquifer() {
+        write!(out, ",aquifer_base_m,aquifer_thickness_m")?;
+    }
+    if world.has_inset_channels() {
+        write!(
+            out,
+            ",surface_water_equivalent_m,surface_wetted_fraction,inset_channel"
+        )?;
+    }
+    writeln!(out)?;
+    let mut by_cell = [None; WIDTH * HEIGHT];
+    for organism in world.population() {
+        by_cell[organism.cell] = Some(organism);
+    }
+    for (i, tile) in world.terrain().iter().enumerate() {
+        let [surface, ground, air, cave] = world.water()[i];
+        write!(
+            out,
+            "{},{},{},{:?},{:.6},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},",
+            world.tick(),
+            i % WIDTH,
+            i / WIDTH,
+            tile.region,
+            tile.bed,
+            tile.surface_depth(surface.depth),
+            surface.salt,
+            surface.salinity(),
+            ground.depth,
+            tile.ground_head(ground.depth),
+            ground.salt,
+            air.depth
+        )?;
+        if let (Some(floor), Some(roof), Some(depth), Some(head)) = (
+            tile.cave_floor,
+            tile.cave_roof,
+            tile.cave_depth(cave.depth),
+            tile.cave_head(cave.depth),
+        ) {
+            write!(
+                out,
+                "{floor:.6},{roof:.6},{depth:.9},{head:.9},{:.9},{:.9},",
+                cave.depth, cave.salt
+            )?;
+        } else {
+            write!(out, ",,,,,,")?;
+        }
+        if let Some(o) = by_cell[i] {
+            write!(
+                out,
+                "{},{},{},{},{:.6},{:.6},{:.6},{:.6}",
+                o.id,
+                o.parent,
+                o.generation,
+                o.age,
+                o.energy,
+                o.genome.salt_optimum,
+                o.genome.affinity,
+                o.genome.motility
+            )?;
+        } else {
+            write!(out, ",,,,,,,")?;
+        }
+        if nutrients {
+            write!(out, ",")?;
+            if let Some(o) = by_cell[i] {
+                write!(out, "{:.9}", o.nutrient * CELL_METRES.powi(2))?;
+            }
+            write!(out, ",{:.12e}", surface.nutrient)?;
+        }
+        if let Some(model) = geomorphology {
+            let sediment = model.total_at(i);
+            write!(
+                out,
+                ",{:.9},{:.12e},{:.12e},{:.12e}",
+                tile.founding_bed,
+                tile.bed - tile.founding_bed,
+                sediment.bed,
+                sediment.suspended
+            )?;
+            if let Some(coarse) = model.coarse_cells() {
+                let fine = model.cells()[i];
+                let coarse = coarse[i];
+                write!(
+                    out,
+                    ",{:.12e},{:.12e},{:.12e},{:.12e}",
+                    fine.bed, fine.suspended, coarse.bed, coarse.suspended
+                )?;
+            }
+        }
+        if let Some(model) = atmosphere {
+            let reading = model.reading(i, air.depth);
+            let dissolved = model.cell(i).dissolved[SURFACE];
+            write!(
+                out,
+                ",{:.9},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+                reading.pressure_pa,
+                reading.wet_fraction[0],
+                reading.wet_fraction[1],
+                reading.wet_fraction[2],
+                reading.vapor_fraction,
+                dissolved[0],
+                dissolved[1],
+                dissolved[2]
+            )?;
+        }
+        if crust.is_some() {
+            write!(out, ",{:.12e}", tile.rock_offset)?;
+        }
+        if has_volcanism {
+            write!(out, ",{:.12e}", tile.lava_height)?;
+        }
+        if let Some(lava) = lava {
+            write!(out, ",")?;
+            if let Some(temperature) = lava.cells()[i].temperature() {
+                write!(out, "{temperature:.6}")?;
+            }
+        }
+        if let Some(cover) = vegetation {
+            let cell = cover.cells()[i];
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e}",
+                cell.cover(),
+                cell.live_moles_m2,
+                cell.litter_moles_m2
+            )?;
+        }
+        if let Some(heat) = heat {
+            let column = heat.columns()[i];
+            write!(out, ",{:.6}", column.air_k)?;
+            for temperature in column.soil_k() {
+                write!(out, ",{temperature:.6}")?;
+            }
+            if humidity {
+                let capacity = heat.air_saturation_m(i);
+                write!(out, ",{capacity:.12e},{:.9}", air.depth / capacity)?;
+            }
+        }
+        if let Some(motion) = motion {
+            let column = motion.at(i);
+            let [east, south] = column.velocity_m_s();
+            write!(out, ",{:.9},{east:.9},{south:.9}", column.effective_depth_m)?;
+        }
+        if let Some(upper) = upper {
+            write!(out, ",{:.12e}", upper[i])?;
+        }
+        if let Some(clouds) = clouds {
+            let cloud = &clouds[i];
+            write!(out, ",{:.9},{:.9}", cloud.temperature_k, cloud.liquid_m)?;
+        }
+        if let Some(heat) = cloud_shading {
+            write!(out, ",{:.9}", heat.cloud_shortwave_transmission(i))?;
+        }
+        if let Some(heat) = cloud_infrared {
+            write!(out, ",{:.9}", heat.cloud_infrared_emissivity(i))?;
+        }
+        if let Some(ice) = ice {
+            write!(out, ",{:.12e}", ice.depth(i))?;
+        }
+        if let Some(model) = radiative_air {
+            let forcing = genesis_engine::greenhouse::longwave_adjustment_w_m2(model.cell(i).air);
+            write!(out, ",{forcing:.9}")?;
+        }
+        if let Some(model) = karst {
+            let volume = if tile.cave_floor.is_some() {
+                model.wall_volume_change_m3_per_m2(i) * CELL_METRES.powi(2)
+            } else {
+                0.0
+            };
+            write!(
+                out,
+                ",{volume:.9e},{:.9e},{:.9e}",
+                model.dissolved_at(i, CAVE)[1],
+                model.dissolved_at(i, SURFACE)[1]
+            )?;
+            let reading = atmosphere.and_then(|air| {
+                model.cave_water_reading(
+                    i,
+                    world.water()[i][CAVE].depth,
+                    air.cell(i).dissolved[CAVE][2],
+                )
+            });
+            if let Some(reading) = reading {
+                write!(out, ",{:.6},{:.9e}", reading.ph, reading.saturation_ratio)?;
+            } else {
+                write!(out, ",,")?;
+            }
+        }
+        if world.has_weather() {
+            for neighbor in [
+                (i % WIDTH + 1 < WIDTH).then_some(i + 1),
+                (i / WIDTH + 1 < HEIGHT).then_some(i + WIDTH),
+            ] {
+                write!(out, ",")?;
+                if let Some(to) = neighbor {
+                    write!(out, "{:.9}", world.vapor_drift(i, to).unwrap())?;
+                }
+            }
+        }
+        if world.has_unconfined_groundwater() {
+            write!(
+                out,
+                ",{:.9},{:.9}",
+                tile.saturated_ground_depth(ground.depth),
+                tile.horizontal_conductivity_ratio()
+            )?;
+        }
+        if world.has_seeded_aquifer() {
+            write!(
+                out,
+                ",{:.9},{:.9}",
+                tile.aquifer_base(),
+                tile.aquifer_thickness_m
+            )?;
+        }
+        if world.has_inset_channels() {
+            write!(
+                out,
+                ",{:.9},{:.9},{}",
+                surface.depth,
+                tile.surface_wetted_fraction(surface.depth),
+                tile.inset_channel
+            )?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
+#[derive(Default)]
+struct RegionalWaterBudget {
+    cells: usize,
+    wet_cells: usize,
+    ground_head: f64,
+    rain: f64,
+    surface: Water,
+    bank_seepage_in: Water,
+    bank_seepage_out: Water,
+    bank_storage_in: Water,
+    bank_storage_out: Water,
+    max_water_error: f64,
+    max_salt_error: f64,
+}
+
+fn cell_series_csv(
+    world: World,
+    ticks: u64,
+    stride: u64,
+    stations: &[(usize, usize)],
+) -> io::Result<()> {
+    let header = "tick,x,y,region,bed_m,surface_depth_m,surface_head_m,surface_salinity_kg_m3,ground_head_m,ground_salinity_kg_m3,offshore_head_m";
+    sample_ticks(world, ticks, stride, header, |out, world| {
+        let tick = world.tick();
+        let offshore_head = world
+            .offshore()
+            .map_or_else(String::new, |pool| format!("{:.12e}", pool.head_m(tick)));
+        for &(x, y) in stations {
+            let cell = index(x, y);
+            let tile = world.terrain()[cell];
+            let [surface, ground, _, _] = world.water()[cell];
+            write!(out, "{tick},{x},{y},{:?}", tile.region)?;
+            for quantity in [
+                tile.bed,
+                tile.surface_depth(surface.depth),
+                tile.bed + tile.surface_depth(surface.depth),
+                surface.salinity(),
+                tile.ground_head(ground.depth),
+                ground.salinity(),
+            ] {
+                write!(out, ",{quantity:.12e}")?;
+            }
+            writeln!(out, ",{offshore_head}")?;
+        }
+        Ok(())
+    })
+}
+
+fn wet_path_series_csv(
+    world: World,
+    ticks: u64,
+    stride: u64,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> io::Result<()> {
+    let from = index(start.0, start.1);
+    let to = index(end.0, end.1);
+    let header = "tick,start_x,start_y,end_x,end_y,start_depth_m,end_depth_m,wet_connected,wet_reachable_cells,fresh_connected,fresh_reachable_cells";
+    sample_ticks(world, ticks, stride, header, |out, world| {
+        let water = world.water();
+        let neighbors = world.neighbor_cells();
+        let depth = |cell: usize| world.terrain()[cell].surface_depth(water[cell][SURFACE].depth);
+        let (wet_connected, wet_count) = surface_reach(water, neighbors, from, to, false, depth);
+        let (fresh_connected, fresh_count) = surface_reach(water, neighbors, from, to, true, depth);
+        writeln!(
+            out,
+            "{},{},{},{},{},{:.12e},{:.12e},{wet_connected},{wet_count},{fresh_connected},{fresh_count}",
+            world.tick(),
+            start.0,
+            start.1,
+            end.0,
+            end.1,
+            depth(from),
+            depth(to)
+        )
+    })
+}
+
+fn surface_reach(
+    water: &[[Water; 4]],
+    neighbors: &[[Option<usize>; 4]],
+    from: usize,
+    to: usize,
+    fresh_only: bool,
+    depth: impl Fn(usize) -> f64,
+) -> (bool, usize) {
+    let eligible = |cell: usize| {
+        let surface = water[cell][SURFACE];
+        depth(cell) >= WET && (!fresh_only || surface.salinity() < FRESH_SALINITY_LIMIT)
+    };
+    if !eligible(from) {
+        return (false, 0);
+    }
+    let mut seen = vec![false; water.len()];
+    let mut pending = vec![from];
+    seen[from] = true;
+    let mut count = 0;
+    while let Some(cell) = pending.pop() {
+        count += 1;
+        for next in neighbors[cell].into_iter().flatten() {
+            if !seen[next] && eligible(next) {
+                seen[next] = true;
+                pending.push(next);
+            }
+        }
+    }
+    (seen[to], count)
+}
+
+fn deepest_fresh_route(
+    water: &[[Water; 4]],
+    neighbors: &[[Option<usize>; 4]],
+    from: usize,
+    to: usize,
+    depth: impl Fn(usize) -> f64,
+) -> Vec<usize> {
+    let depth_key = |cell: usize| {
+        let surface = water[cell][SURFACE];
+        if depth(cell) > 0.0 && surface.salinity() < FRESH_SALINITY_LIMIT {
+            // Positive finite floating-point depths sort numerically by their bits.
+            depth(cell).to_bits()
+        } else {
+            0
+        }
+    };
+    let start_depth = depth_key(from);
+    if start_depth == 0 || depth_key(to) == 0 {
+        return Vec::new();
+    }
+    let mut best = vec![0; water.len()];
+    let mut previous = vec![from; water.len()];
+    let mut pending = BinaryHeap::from([(start_depth, from)]);
+    best[from] = start_depth;
+    while let Some((depth, cell)) = pending.pop() {
+        if cell == to {
+            let mut route = vec![to];
+            let mut step = to;
+            while step != from {
+                step = previous[step];
+                route.push(step);
+            }
+            route.reverse();
+            return route;
+        }
+        if depth < best[cell] {
+            continue;
+        }
+        for next in neighbors[cell].into_iter().flatten() {
+            let candidate = depth.min(depth_key(next));
+            if candidate > best[next] {
+                best[next] = candidate;
+                previous[next] = cell;
+                pending.push((candidate, next));
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn fresh_route_csv(world: &World, start: (usize, usize), end: (usize, usize)) -> io::Result<()> {
+    let water = world.water();
+    let depth = |cell: usize| world.terrain()[cell].surface_depth(water[cell][SURFACE].depth);
+    let route = deepest_fresh_route(
+        water,
+        world.neighbor_cells(),
+        index(start.0, start.1),
+        index(end.0, end.1),
+        depth,
+    );
+    let minimum = route
+        .iter()
+        .map(|&cell| depth(cell))
+        .fold(f64::INFINITY, f64::min);
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "tick,step,x,y,surface_depth_m,surface_salinity_kg_m3,shallowest,meets_wet_threshold"
+    )?;
+    for (step, cell) in route.into_iter().enumerate() {
+        let surface = water[cell][SURFACE];
+        writeln!(
+            out,
+            "{},{step},{},{},{:.12e},{:.12e},{},{}",
+            world.tick(),
+            cell % WIDTH,
+            cell / WIDTH,
+            depth(cell),
+            surface.salinity(),
+            depth(cell) == minimum,
+            depth(cell) >= WET
+        )?;
+    }
+    out.flush()
+}
+
+fn sample_ticks(
+    mut world: World,
+    ticks: u64,
+    stride: u64,
+    header: &str,
+    mut sample: impl FnMut(&mut dyn Write, &World) -> io::Result<()>,
+) -> io::Result<()> {
+    let end = world
+        .tick()
+        .checked_add(ticks)
+        .ok_or_else(|| usage("sampled replay would exceed the maximum tick"))?;
+    let mut background = host::Background::start(DEFAULT_BUSY_CPU_PERCENT)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(out, "{header}")?;
+    loop {
+        let tick = world.tick();
+        sample(&mut out, &world)?;
+        out.flush()?;
+        if tick == end {
+            return Ok(());
+        }
+        let next = tick.saturating_add(stride).min(end);
+        while world.tick() < next {
+            if host::stop_requested() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "sampled replay interrupted",
+                ));
+            }
+            let batch = (next - world.tick()).min(TICKS_PER_DAY);
+            for _ in 0..batch {
+                world.step();
+            }
+            let sample = background.sample()?;
+            background.pace(sample);
+        }
+    }
+}
+
+fn replay_days(
+    mut world: World,
+    days: u64,
+    header: &str,
+    mut write_day: impl FnMut(&mut dyn Write, u64, &World, Vec<CellBudget>) -> io::Result<()>,
+) -> io::Result<()> {
+    days.checked_mul(TICKS_PER_DAY)
+        .and_then(|ticks| world.tick().checked_add(ticks))
+        .ok_or_else(|| usage("daily replay would exceed the maximum tick"))?;
+    let mut background = host::Background::start(DEFAULT_BUSY_CPU_PERCENT)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(out, "{header}")?;
+    for _ in 0..days {
+        if host::stop_requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "daily replay interrupted",
+            ));
+        }
+        let start = world.tick();
+        let budget = world
+            .measure_day()
+            .ok_or_else(|| usage("daily replay would exceed the maximum tick"))?;
+        write_day(&mut out, start, &world, budget)?;
+        out.flush()?;
+        let sample = background.sample()?;
+        background.pace(sample);
+    }
+    Ok(())
+}
+
+fn bank_series_csv(world: World, days: u64) -> io::Result<()> {
+    if !world.has_bank_seepage() {
+        return Err(usage(
+            "--bank-series needs a checkpoint with bank seepage or storage",
+        ));
+    }
+    let header = "start_tick,end_tick,x,y,region,bed_m,surface_depth_m,ground_head_m,bank_seepage_in_m3,bank_seepage_in_salt_kg,bank_seepage_out_m3,bank_seepage_out_salt_kg,bank_storage_in_m3,bank_storage_in_salt_kg,bank_storage_out_m3,bank_storage_out_salt_kg";
+    let area = CELL_METRES.powi(2);
+    replay_days(world, days, header, |out, start, world, budget| {
+        for (i, (tile, cell)) in world.terrain().iter().zip(budget).enumerate() {
+            let transfers = [
+                cell.bank_seepage_in,
+                cell.bank_seepage_out,
+                cell.bank_storage_in,
+                cell.bank_storage_out,
+            ];
+            if transfers.iter().all(|parcel| parcel.depth == 0.0) {
+                continue;
+            }
+            write!(
+                out,
+                "{start},{},{},{},{:?},{:.12e},{:.12e},{:.12e}",
+                world.tick(),
+                i % WIDTH,
+                i / WIDTH,
+                tile.region,
+                tile.bed,
+                tile.surface_depth(cell.final_water[SURFACE].depth),
+                tile.ground_head(cell.final_water[GROUND].depth),
+            )?;
+            for parcel in transfers {
+                write!(
+                    out,
+                    ",{:.12e},{:.12e}",
+                    parcel.depth * area,
+                    parcel.salt * area
+                )?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    })
+}
+
+fn water_series_csv(
+    world: World,
+    days: u64,
+    x: RangeInclusive<usize>,
+    y: RangeInclusive<usize>,
+) -> io::Result<()> {
+    let header = "start_tick,end_tick,region,cells,wet_cells,mean_ground_head_m,rain_m3,surface_water_m3,surface_salt_kg,bank_seepage_in_m3,bank_seepage_in_salt_kg,bank_seepage_out_m3,bank_seepage_out_salt_kg,bank_storage_in_m3,bank_storage_in_salt_kg,bank_storage_out_m3,bank_storage_out_salt_kg,max_cell_water_error_m3,max_cell_salt_error_kg";
+    let area = CELL_METRES.powi(2);
+    replay_days(world, days, header, |out, start, world, budget| {
+        let mut regions = [Region::Hills, Region::River, Region::Lake, Region::Coast]
+            .map(|region| (region, RegionalWaterBudget::default()));
+        for (i, (tile, cell)) in world.terrain().iter().zip(budget).enumerate() {
+            if !x.contains(&(i % WIDTH)) || !y.contains(&(i / WIDTH)) {
+                continue;
+            }
+            let (_, region) = &mut regions[match tile.region {
+                Region::Hills => 0,
+                Region::River => 1,
+                Region::Lake => 2,
+                Region::Coast => 3,
+            }];
+            region.cells += 1;
+            region.wet_cells +=
+                usize::from(tile.surface_depth(cell.final_water[SURFACE].depth) >= WET);
+            region.ground_head += tile.ground_head(cell.final_water[GROUND].depth);
+            region.rain += cell.rain.depth;
+            for (total, parcel) in [
+                (&mut region.surface, cell.final_water[SURFACE]),
+                (&mut region.bank_seepage_in, cell.bank_seepage_in),
+                (&mut region.bank_seepage_out, cell.bank_seepage_out),
+                (&mut region.bank_storage_in, cell.bank_storage_in),
+                (&mut region.bank_storage_out, cell.bank_storage_out),
+            ] {
+                total.depth += parcel.depth;
+                total.salt += parcel.salt;
+            }
+            for error in cell.balance_error() {
+                region.max_water_error = region.max_water_error.max(error.depth.abs());
+                region.max_salt_error = region.max_salt_error.max(error.salt.abs());
+            }
+        }
+        for (name, region) in regions {
+            if region.cells == 0 {
+                continue;
+            }
+            write!(
+                out,
+                "{start},{},{name:?},{},{},{:.12e},{:.12e}",
+                world.tick(),
+                region.cells,
+                region.wet_cells,
+                region.ground_head / region.cells as f64,
+                region.rain * area
+            )?;
+            for parcel in [
+                region.surface,
+                region.bank_seepage_in,
+                region.bank_seepage_out,
+                region.bank_storage_in,
+                region.bank_storage_out,
+            ] {
+                write!(
+                    out,
+                    ",{:.12e},{:.12e}",
+                    parcel.depth * area,
+                    parcel.salt * area
+                )?;
+            }
+            writeln!(
+                out,
+                ",{:.12e},{:.12e}",
+                region.max_water_error * area,
+                region.max_salt_error * area
+            )?;
+        }
+        Ok(())
+    })
+}
+
+struct FlowSection {
+    east: bool,
+    cut: usize,
+    span: RangeInclusive<usize>,
+}
+
+impl FlowSection {
+    fn read(args: &mut impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let east = match args.next().as_deref().and_then(|value| value.to_str()) {
+            Some("east") => true,
+            Some("south") => false,
+            _ => return Err(usage("--flow-series needs east or south after DAYS")),
+        };
+        let mut coordinate = || {
+            args.next()
+                .and_then(|value| value.to_str()?.parse::<usize>().ok())
+                .ok_or_else(|| usage("--flow-series needs nonnegative CUT FIRST LAST coordinates"))
+        };
+        let (cut, first, last) = (coordinate()?, coordinate()?, coordinate()?);
+        let (length, width) = if east {
+            (WIDTH, HEIGHT)
+        } else {
+            (HEIGHT, WIDTH)
+        };
+        if cut >= length - 1 || last >= width || first > last {
+            return Err(usage(
+                "flow section needs an interior cut and a nonempty in-grid span",
+            ));
+        }
+        Ok(Self {
+            east,
+            cut,
+            span: first..=last,
+        })
+    }
+}
+
+fn flow_series_csv(world: World, days: u64, section: FlowSection) -> io::Result<()> {
+    let header = "start_tick,end_tick,direction,cut,first,last,forward_m3,reverse_m3,net_m3,mean_net_m3_s,forward_advected_salt_kg,reverse_advected_salt_kg";
+    let area = CELL_METRES.powi(2);
+    let seconds = (TICKS_PER_DAY * MINUTES_PER_TICK * 60) as f64;
+    replay_days(world, days, header, |out, start, world, budget| {
+        let (mut forward_m3, mut reverse_m3) = (0.0, 0.0);
+        let (mut forward_salt_kg, mut reverse_salt_kg) = (0.0, 0.0);
+        for offset in section.span.clone() {
+            let face = if section.east {
+                &budget[index(section.cut, offset)].surface_east
+            } else {
+                &budget[index(offset, section.cut)].surface_south
+            };
+            forward_m3 += face.forward.depth * area;
+            reverse_m3 += face.reverse.depth * area;
+            forward_salt_kg += face.forward.salt * area;
+            reverse_salt_kg += face.reverse.salt * area;
+        }
+        let direction = if section.east { "east" } else { "south" };
+        let net = forward_m3 - reverse_m3;
+        writeln!(
+            out,
+            "{start},{},{direction},{},{},{},{forward_m3:.12e},{reverse_m3:.12e},{net:.12e},{:.12e},{forward_salt_kg:.12e},{reverse_salt_kg:.12e}",
+            world.tick(),
+            section.cut,
+            section.span.start(),
+            section.span.end(),
+            net / seconds
+        )
+    })
+}
+
+fn budget_csv(mut world: World) -> io::Result<()> {
+    let bank_seepage = world.has_bank_seepage();
+    let bank_storage = world.has_bank_storage();
+    let nutrients = world.has_nutrient_cycle();
+    let vegetation = world.vegetation().is_some();
+    let tides = world.offshore().is_some();
+    let ice = world.ice().is_some();
+    let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
+    let clouds = world.heat().and_then(|heat| heat.clouds()).is_some();
+    let cloud_shading = world.heat().is_some_and(|heat| heat.has_cloud_shading());
+    let cloud_infrared = world.heat().is_some_and(|heat| heat.has_cloud_infrared());
+    let regional_air = world.heat().and_then(|heat| heat.regional_air()).is_some();
+    let rain_recycling = world.heat().is_some_and(|heat| heat.has_rain_recycling());
+    let wind_heat = world
+        .air_motion()
+        .is_some_and(|motion| motion.transports_heat());
+    let wind_gases = world
+        .air_motion()
+        .is_some_and(|motion| motion.transports_dry_gases());
+    let circulation = world
+        .air_motion()
+        .is_some_and(|motion| motion.circulates_vapor());
+    let start = world.tick();
+    let budget = world
+        .measure_day()
+        .ok_or_else(|| usage("budget would exceed the maximum tick"))?;
+    let end = world.tick();
+    let area = CELL_METRES.powi(2);
+    let mut out = BufWriter::new(io::stdout().lock());
+
+    write!(out, "start_tick,end_tick,x,y,region")?;
+    for phase in ["rain", "evaporation", "infiltration", "seepage"] {
+        write!(out, ",{phase}_m3,{phase}_salt_kg")?;
+        if nutrients {
+            write!(out, ",{phase}_nutrient_kg")?;
+        }
+    }
+    if nutrients {
+        write!(out, ",surface_biological_nutrient_kg")?;
+    }
+    if vegetation {
+        write!(
+            out,
+            ",canopy_ground_exchange_m3,canopy_ground_exchange_nutrient_kg,transpiration_m3"
+        )?;
+    }
+    if tides {
+        write!(out, ",offshore_exchange_m3,offshore_exchange_salt_kg")?;
+        if nutrients {
+            write!(out, ",offshore_exchange_nutrient_kg")?;
+        }
+    }
+    if ice {
+        write!(out, ",net_surface_frozen_m3")?;
+    }
+    if upper {
+        write!(
+            out,
+            ",upper_air_initial_m3,upper_air_final_m3,upper_air_from_lower_m3,upper_air_routed_m3,upper_air_rain_m3,upper_air_balance_error_m3"
+        )?;
+    }
+    if rain_recycling {
+        write!(out, ",upper_air_rain_evaporated_m3")?;
+    }
+    if wind_heat {
+        write!(out, ",wind_sensible_heat_j")?;
+    }
+    if wind_gases {
+        write!(out, ",wind_n2_mol,wind_o2_mol,wind_co2_mol")?;
+    }
+    if circulation {
+        write!(out, ",wind_vertical_vapor_m3")?;
+    }
+    if clouds {
+        write!(
+            out,
+            ",cloud_initial_m3,cloud_final_m3,cloud_routed_m3,cloud_from_vapor_m3,cloud_balance_error_m3"
+        )?;
+    }
+    if cloud_shading {
+        write!(out, ",cloud_reflected_shortwave_j")?;
+    }
+    if cloud_infrared {
+        write!(out, ",cloud_net_longwave_j,sky_net_longwave_j")?;
+    }
+    if regional_air {
+        write!(
+            out,
+            ",regional_vapor_m3,regional_cloud_m3,regional_sensible_j"
+        )?;
+    }
+    for layer in ["surface", "ground", "vapor", "cave"] {
+        for quantity in ["initial", "final", "routed", "balance_error"] {
+            write!(out, ",{layer}_{quantity}_m3,{layer}_{quantity}_salt_kg")?;
+            if nutrients {
+                write!(out, ",{layer}_{quantity}_nutrient_kg")?;
+            }
+        }
+    }
+    for (enabled, prefix) in [
+        (bank_seepage, "bank_seepage"),
+        (bank_storage, "bank_storage"),
+    ] {
+        if !enabled {
+            continue;
+        }
+        for direction in ["in", "out"] {
+            write!(out, ",{prefix}_{direction}_m3,{prefix}_{direction}_salt_kg")?;
+            if nutrients {
+                write!(out, ",{prefix}_{direction}_nutrient_kg")?;
+            }
+        }
+    }
+    writeln!(out)?;
+
+    for (i, cell) in budget.iter().enumerate() {
+        write!(
+            out,
+            "{start},{end},{},{},{:?}",
+            i % WIDTH,
+            i / WIDTH,
+            world.terrain()[i].region
+        )?;
+        for transfer in [cell.rain, cell.evaporation, cell.infiltration, cell.seepage] {
+            write!(
+                out,
+                ",{:.12e},{:.12e}",
+                transfer.depth * area,
+                transfer.salt * area
+            )?;
+            if nutrients {
+                write!(out, ",{:.12e}", transfer.nutrient * area)?;
+            }
+        }
+        if nutrients {
+            write!(out, ",{:.12e}", cell.biological_nutrient * area)?;
+        }
+        if vegetation {
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e}",
+                cell.canopy_ground_exchange.depth * area,
+                cell.canopy_ground_exchange.nutrient * area,
+                cell.transpiration_depth * area
+            )?;
+        }
+        if tides {
+            write!(
+                out,
+                ",{:.12e},{:.12e}",
+                cell.offshore_exchange.depth * area,
+                cell.offshore_exchange.salt * area
+            )?;
+            if nutrients {
+                write!(out, ",{:.12e}", cell.offshore_exchange.nutrient * area)?;
+            }
+        }
+        if ice {
+            write!(out, ",{:.12e}", cell.frozen_surface_m * area)?;
+        }
+        if upper {
+            for value in [
+                cell.upper_initial_m,
+                cell.upper_final_m,
+                cell.upper_exchange_m,
+                cell.upper_routed_m,
+                cell.upper_rain_m,
+                cell.upper_air_balance_error_m(),
+            ] {
+                write!(out, ",{:.12e}", value * area)?;
+            }
+        }
+        if rain_recycling {
+            write!(out, ",{:.12e}", cell.upper_rain_evaporated_m * area)?;
+        }
+        if wind_heat {
+            write!(out, ",{:.12e}", cell.routed_sensible_heat_j_m2 * area)?;
+        }
+        if wind_gases {
+            for transfer in cell.routed_dry_gas_mol_m2 {
+                write!(out, ",{:.12e}", transfer * area)?;
+            }
+        }
+        if circulation {
+            write!(out, ",{:.12e}", cell.wind_vertical_vapor_m * area)?;
+        }
+        if clouds {
+            for volume in [
+                cell.cloud_initial_m,
+                cell.cloud_final_m,
+                cell.cloud_routed_m,
+                cell.upper_vapor_to_liquid_m,
+                cell.cloud_balance_error_m(),
+            ] {
+                write!(out, ",{:.12e}", volume * area)?;
+            }
+        }
+        if cloud_shading {
+            write!(out, ",{:.12e}", cell.cloud_reflected_shortwave_j_m2 * area)?;
+        }
+        if cloud_infrared {
+            write!(
+                out,
+                ",{:.12e},{:.12e}",
+                cell.cloud_net_longwave_j_m2 * area,
+                cell.sky_net_longwave_j_m2 * area
+            )?;
+        }
+        if regional_air {
+            for value in [
+                cell.regional_vapor_m,
+                cell.regional_cloud_m,
+                cell.regional_sensible_j_m2,
+            ] {
+                write!(out, ",{:.12e}", value * area)?;
+            }
+        }
+        for (layer, error) in cell.balance_error().into_iter().enumerate() {
+            for quantity in [
+                cell.initial[layer],
+                cell.final_water[layer],
+                cell.routed[layer],
+                error,
+            ] {
+                write!(
+                    out,
+                    ",{:.12e},{:.12e}",
+                    quantity.depth * area,
+                    quantity.salt * area
+                )?;
+                if nutrients {
+                    write!(out, ",{:.12e}", quantity.nutrient * area)?;
+                }
+            }
+        }
+        for (enabled, parcels) in [
+            (bank_seepage, [cell.bank_seepage_in, cell.bank_seepage_out]),
+            (bank_storage, [cell.bank_storage_in, cell.bank_storage_out]),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for parcel in parcels {
+                write!(
+                    out,
+                    ",{:.12e},{:.12e}",
+                    parcel.depth * area,
+                    parcel.salt * area
+                )?;
+                if nutrients {
+                    write!(out, ",{:.12e}", parcel.nutrient * area)?;
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
+fn events_csv(mut world: World) -> io::Result<()> {
+    world
+        .tick()
+        .checked_add(TICKS_PER_DAY)
+        .ok_or_else(|| usage("event replay would exceed the maximum tick"))?;
+    let area = CELL_METRES.powi(2);
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "tick,event,id,parent,generation,x,y,age_ticks,energy,nutrient_kg,salt_optimum,affinity,motility,parent_salt_optimum,parent_affinity,parent_motility,mutated"
+    )?;
+    let mut events = Vec::new();
+    for _ in 0..TICKS_PER_DAY {
+        world.step_observing_life(&mut events);
+        for event in &events {
+            let (kind, organism, parent) = match *event {
+                LifeEvent::Birth {
+                    child,
+                    parent_genome,
+                } => ("birth", child, Some(parent_genome)),
+                LifeEvent::Death { organism } => ("death", organism, None),
+            };
+            let genome = organism.genome;
+            write!(
+                out,
+                "{},{kind},{},{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+                world.tick(),
+                organism.id,
+                organism.parent,
+                organism.generation,
+                organism.cell % WIDTH,
+                organism.cell / WIDTH,
+                organism.age,
+                organism.energy,
+                organism.nutrient * area,
+                genome.salt_optimum,
+                genome.affinity,
+                genome.motility,
+            )?;
+            if let Some(parent) = parent {
+                writeln!(
+                    out,
+                    ",{:.12e},{:.12e},{:.12e},{}",
+                    parent.salt_optimum,
+                    parent.affinity,
+                    parent.motility,
+                    parent != genome
+                )?;
+            } else {
+                writeln!(out, ",,,,")?;
+            }
+        }
+    }
+    out.flush()
+}
+
+fn basins_csv(world: &World) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "tick,bottom_x,bottom_y,floor_m,spill_m,area_m2,wet_area_m2,capacity_m3,water_m3,water_below_spill_m3,peak_water_level_m,salt_kg,spill_x,spill_y,coast_x,coast_y"
+    )?;
+    for basin in basins::analyze(world) {
+        write!(
+            out,
+            "{},{},{},{:.9},{:.9},{:.3},{:.3},{:.9},{:.9},{:.9},",
+            world.tick(),
+            basin.bottom_cell % WIDTH,
+            basin.bottom_cell / WIDTH,
+            basin.floor_m,
+            basin.spill_m,
+            basin.area_m2,
+            basin.wet_area_m2,
+            basin.capacity_m3,
+            basin.water_m3,
+            basin.water_below_spill_m3
+        )?;
+        if let Some(peak) = basin.peak_water_level_m {
+            write!(out, "{peak:.9}")?;
+        }
+        writeln!(
+            out,
+            ",{:.9},{},{},{},{}",
+            basin.salt_kg,
+            basin.spill_cell % WIDTH,
+            basin.spill_cell / WIDTH,
+            basin.coast_cell % WIDTH,
+            basin.coast_cell / WIDTH
+        )?;
+    }
+    out.flush()
+}
+
+fn basin_changes_csv(before: &World, after: &World) -> io::Result<()> {
+    if before.tick() > after.tick() {
+        return Err(usage(
+            "--basin-changes expects the earlier checkpoint first",
+        ));
+    }
+    if before.terrain_seed() != after.terrain_seed() {
+        return Err(usage(
+            "--basin-changes needs the same founding terrain in both checkpoints",
+        ));
+    }
+    let mut out = BufWriter::new(io::stdout().lock());
+    write!(
+        out,
+        "before_tick,after_tick,geometry,wet_change,route_changed,overlap_m2,successors,predecessors"
+    )?;
+    for prefix in ["before", "after"] {
+        for field in [
+            "bottom_x",
+            "bottom_y",
+            "spill_x",
+            "spill_y",
+            "coast_x",
+            "coast_y",
+            "spill_m",
+            "area_m2",
+            "wet_area_m2",
+            "capacity_m3",
+            "water_m3",
+        ] {
+            write!(out, ",{prefix}_{field}")?;
+        }
+    }
+    writeln!(out)?;
+    for change in basins::compare(before, after) {
+        let (geometry, wet_change, route_changed) = match (change.before, change.after) {
+            (Some(a), Some(b)) => {
+                let geometry = match (change.successors > 1, change.predecessors > 1) {
+                    (true, true) => "reorganized",
+                    (true, false) => "split",
+                    (false, true) => "merged",
+                    (false, false) => "persisted",
+                };
+                let wet = match (a.wet_area_m2 > 0.0, b.wet_area_m2 > 0.0) {
+                    (false, true) => "became_wet",
+                    (true, false) => "became_dry",
+                    _ => "",
+                };
+                let changed = if (a.spill_cell, a.coast_cell) != (b.spill_cell, b.coast_cell) {
+                    "true"
+                } else {
+                    "false"
+                };
+                (geometry, wet, changed)
+            }
+            (Some(_), None) => ("lost", "", ""),
+            (None, Some(_)) => ("formed", "", ""),
+            (None, None) => unreachable!("a change needs at least one basin"),
+        };
+        write!(
+            out,
+            "{},{},{geometry},{wet_change},{route_changed},{:.3},{},{}",
+            before.tick(),
+            after.tick(),
+            change.overlap_m2,
+            change.successors,
+            change.predecessors
+        )?;
+        for basin in [change.before, change.after] {
+            if let Some(basin) = basin {
+                for cell in [basin.bottom_cell, basin.spill_cell, basin.coast_cell] {
+                    write!(out, ",{},{}", cell % WIDTH, cell / WIDTH)?;
+                }
+                write!(
+                    out,
+                    ",{:.9},{:.3},{:.3},{:.9},{:.9}",
+                    basin.spill_m,
+                    basin.area_m2,
+                    basin.wet_area_m2,
+                    basin.capacity_m3,
+                    basin.water_m3
+                )?;
+            } else {
+                write!(out, ",,,,,,,,,,,")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
+#[cfg(test)]
+mod wet_path_tests {
+    use super::*;
+
+    #[test]
+    fn salty_water_breaks_fresh_reach_and_dry_ground_breaks_both_paths() {
+        let neighbors = [
+            [None, Some(1), None, None],
+            [Some(0), Some(2), None, None],
+            [Some(1), None, None, None],
+        ];
+        let mut water = [[Water::default(); 4]; 3];
+        for cell in &mut water {
+            cell[SURFACE].depth = WET;
+        }
+        assert_eq!(
+            surface_reach(&water, &neighbors, 0, 2, true, |i| water[i][SURFACE].depth),
+            (true, 3)
+        );
+        water[1][SURFACE].salt = WET;
+        assert_eq!(
+            surface_reach(&water, &neighbors, 0, 2, false, |i| water[i][SURFACE].depth),
+            (true, 3)
+        );
+        assert_eq!(
+            surface_reach(&water, &neighbors, 0, 2, true, |i| water[i][SURFACE].depth),
+            (false, 1)
+        );
+        water[1][SURFACE].depth = WET / 2.0;
+        assert_eq!(
+            surface_reach(&water, &neighbors, 0, 2, false, |i| water[i][SURFACE].depth),
+            (false, 1)
+        );
+        assert_eq!(
+            surface_reach(&water, &neighbors, 1, 1, false, |i| water[i][SURFACE].depth),
+            (false, 0)
+        );
+    }
+
+    #[test]
+    fn deepest_fresh_route_prefers_deeper_cells_and_can_trace_a_shallow_connection() {
+        let neighbors = [
+            [None, Some(1), None, Some(3)],
+            [Some(0), Some(2), None, None],
+            [Some(1), None, None, Some(4)],
+            [None, Some(4), Some(0), None],
+            [Some(3), None, Some(2), None],
+        ];
+        let mut water = [[Water::default(); 4]; 5];
+        for (cell, depth) in water.iter_mut().zip([0.05, 0.005, 0.05, 0.03, 0.02]) {
+            cell[SURFACE].depth = depth;
+        }
+        assert_eq!(
+            deepest_fresh_route(&water, &neighbors, 0, 2, |i| water[i][SURFACE].depth),
+            [0, 3, 4, 2]
+        );
+        water[4][SURFACE].salt = 0.02;
+        assert_eq!(
+            deepest_fresh_route(&water, &neighbors, 0, 2, |i| water[i][SURFACE].depth),
+            [0, 1, 2]
+        );
+        water[1][SURFACE].depth = 0.0;
+        assert!(
+            deepest_fresh_route(&water, &neighbors, 0, 2, |i| water[i][SURFACE].depth).is_empty()
+        );
+        assert_eq!(
+            deepest_fresh_route(&water, &neighbors, 0, 0, |i| water[i][SURFACE].depth),
+            [0]
+        );
+    }
+}

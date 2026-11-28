@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Genesis Engine · Watershed</title>
+<style>
+    :root { color-scheme: dark; background: #101919; color: #f1f3e8; }
+    body { max-width: 1170px; margin: 0 auto; padding: 32px 24px; font: 16px system-ui, sans-serif; }
+    header { display: flex; gap: 12px 32px; justify-content: space-between; align-items: end; flex-wrap: wrap; }
+    h1 { font: 500 clamp(32px, 5vw, 54px)/1.05 Georgia, serif; margin: 0; }
+    p { color: #c0cfc7; margin: 8px 0 0; }
+    #stats { font-variant-numeric: tabular-nums; }
+    .maps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 12px 0 0; }
+    figure { margin: 0; padding: 12px; background: #182323; border: 1px solid #344541; border-radius: 8px; }
+    h2 { margin: 0 0 8px; font-size: 16px; font-weight: 650; }
+    canvas { display: block; width: 100%; image-rendering: pixelated; cursor: crosshair; border-radius: 3px; }
+    canvas:focus-visible { outline: 2px solid #f6db98; outline-offset: 3px; }
+    figcaption { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #c0cfc7; font-size: 13px; margin-top: 8px; }
+    i { display: inline-block; width: .75em; height: .75em; margin-right: .35em; background: var(--swatch); }
+    .selection { position: sticky; top: 0; z-index: 1; padding: 10px 0; margin-top: 8px; background: #101919; }
+    .selection p { margin-top: 0; }
+    #details { color: #f1f3e8; font-variant-numeric: tabular-nums; margin: 0 0 4px; }
+    @media (max-width: 670px) { .maps { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<header>
+    <div><h1>Genesis Watershed</h1><p id="distance"></p></div>
+    <p id="stats"></p>
+</header>
+<aside class="selection" aria-label="Cell measurements">
+    <p id="details" aria-live="polite"></p>
+    <p>Point at a cell or focus a map and use the arrow keys to inspect it.</p>
+</aside>
+<main class="maps">
+    <figure><h2>Elevation</h2><canvas id="elevation" tabindex="0" aria-label="Elevation map"></canvas>
+        <figcaption><span><i style="--swatch:#223b49"></i><span id="minimum"></span></span><span><i style="--swatch:#61804c"></i>0 m</span><span><i style="--swatch:#ebdbb0"></i><span id="maximum"></span></span></figcaption></figure>
+    <figure><h2>Surface water salinity</h2><canvas id="salinity" tabindex="0" aria-label="Surface water salinity map"></canvas>
+        <figcaption><span><i style="--swatch:#7be8f3"></i>Fresh &lt;0.5</span><span><i style="--swatch:#65baaa"></i>Brackish 0.5–25</span><span><i style="--swatch:#567bde"></i>Saline 25–40</span><span><i style="--swatch:#c19de3"></i>≥40 kg/m³</span></figcaption></figure>
+    <figure><h2>Cave water depth</h2><canvas id="cave" tabindex="0" aria-label="Cave water depth map"></canvas>
+        <figcaption><span><i style="--swatch:#87604e"></i>Dry void</span><span><i style="--swatch:#337689"></i>Shallow</span><span><i style="--swatch:#a0e8fb"></i>Deep</span><span><i style="--swatch:#ffcb74"></i>Spring outlet</span></figcaption></figure>
+    <figure><h2>Aquatic life by inherited salinity preference</h2><canvas id="life" tabindex="0" aria-label="Aquatic population map"></canvas>
+        <figcaption><span><i style="--swatch:#f5e18b"></i>Fresh</span><span><i style="--swatch:#98e8a5"></i>Brackish</span><span><i style="--swatch:#d6afff"></i>Saline</span></figcaption></figure>
+</main>
+<!-- checkpoint data -->
+<script>
+    const {width, height, cellMetres, wet, spring, tick, day, population, births, mutations, cells} = snapshot;
+    const elevations = cells.map(([bed]) => bed);
+    const low = Math.min(...elevations);
+    const high = Math.max(...elevations);
+    document.querySelector('#minimum').textContent = `${low.toFixed(1)} m`;
+    document.querySelector('#maximum').textContent = `${high.toFixed(1)} m`;
+    document.querySelector('#distance').textContent = `${width * cellMetres / 1000} × ${height * cellMetres / 1000} km · ${cellMetres} m cells · Saved snapshot`;
+    document.querySelector('#stats').textContent = `Day ${day} · Tick ${tick.toLocaleString()} · ${population} living · ${births.toLocaleString()} births · ${mutations.toLocaleString()} mutated offspring`;
+
+    function blend(start, end, amount) {
+        const fraction = Math.max(0, Math.min(1, amount));
+        const channels = start.map((value, i) => Math.round(value + (end[i] - value) * fraction));
+        return `rgb(${channels.join(',')})`;
+    }
+
+    function elevation(metres, muted = false) {
+        if (metres < 0) return muted ? '#20343a' : blend([34, 59, 73], [88, 116, 112], 1 - metres / Math.min(-1, low));
+        const fraction = metres / Math.max(1, high);
+        return muted ? blend([39, 52, 43], [61, 66, 52], fraction)
+            : blend([97, 128, 76], [235, 219, 176], fraction);
+    }
+
+    const layers = {
+        elevation: ([bed]) => elevation(bed),
+        salinity: ([bed, water, salt]) => water < wet ? elevation(bed, true)
+            : salt < 0.5 ? '#7be8f3' : salt < 25 ? '#65baaa' : salt < 40 ? '#567bde' : '#c19de3',
+        cave: ([bed, , , cave], i) => i === spring ? '#ffcb74' : cave === null ? elevation(bed, true)
+            : cave < wet ? '#87604e' : blend([51, 118, 137], [160, 232, 251], cave / 5),
+        life: ([bed, water, , , optimum]) => optimum === null ? (water < wet ? elevation(bed, true) : '#314f62')
+            : optimum < 0.5 ? '#f5e18b' : optimum < 25 ? '#98e8a5' : '#d6afff',
+    };
+
+    const scale = 8;
+    const maps = Object.entries(layers).map(([id, color]) => {
+        const canvas = document.getElementById(id);
+        canvas.width = width * scale;
+        canvas.height = height * scale;
+        const context = canvas.getContext('2d');
+        cells.forEach((cell, index) => {
+            context.fillStyle = color(cell, index);
+            context.fillRect(index % width * scale, Math.floor(index / width) * scale, scale, scale);
+        });
+        return {canvas, context, base: context.getImageData(0, 0, canvas.width, canvas.height)};
+    });
+
+    const details = document.getElementById('details');
+    let x = spring % width;
+    let y = Math.floor(spring / width);
+    function select(column, row) {
+        x = Math.max(0, Math.min(width - 1, column));
+        y = Math.max(0, Math.min(height - 1, row));
+        const [bed, water, salt, cave, optimum] = cells[y * width + x];
+        const measurements = [`Cell ${x}, ${y}`, `elevation ${bed.toFixed(2)} m`, `surface depth ${water.toFixed(3)} m`];
+        if (water >= wet) measurements.push(`salinity ${salt.toFixed(2)} kg/m³`);
+        if (cave !== null) measurements.push(`cave water ${cave.toFixed(2)} m`);
+        if (optimum !== null) measurements.push(`salinity preference ${optimum.toFixed(2)} kg/m³`);
+        details.textContent = measurements.join(' · ');
+        for (const {context, base} of maps) {
+            context.putImageData(base, 0, 0);
+            context.strokeStyle = '#111919';
+            context.strokeRect(x * scale - 0.5, y * scale - 0.5, scale + 1, scale + 1);
+            context.strokeStyle = '#ffffff';
+            context.strokeRect(x * scale + 0.5, y * scale + 0.5, scale - 1, scale - 1);
+        }
+    }
+
+    for (const {canvas} of maps) {
+        const point = event => {
+            const bounds = canvas.getBoundingClientRect();
+            const column = Math.floor((event.clientX - bounds.left) / bounds.width * width);
+            const row = Math.floor((event.clientY - bounds.top) / bounds.height * height);
+            if (column !== x || row !== y) select(column, row);
+        };
+        canvas.addEventListener('pointermove', point);
+        canvas.addEventListener('pointerdown', point);
+        canvas.addEventListener('keydown', event => {
+            const move = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]};
+            if (Object.hasOwn(move, event.key)) {
+                event.preventDefault();
+                const [dx, dy] = move[event.key];
+                select(x + dx, y + dy);
+            }
+        });
+    }
+    select(x, y);
+</script>
+</html>

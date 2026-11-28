@@ -1,0 +1,12 @@
+# Genesis Engine changelog
+
+## 1.0.0
+
+The first headless release includes a 6.4 × 4.0 km demonstration with a river, freshwater lake, coastal shelf, permeable ground and an underground cave system. The reference run advances in 15-minute simulation ticks with day and night, a basic water cycle, salinity, and an aquatic test population with inheritance and mutation.
+
+- Create, resume, pause, inspect and fork saved worlds. The Windows runner supports Busy, Idle and Auto CPU profiles and can checkpoint and pause at its configured memory budget.
+- Inspect maps, material budgets, daily transfers in a selected area, river discharge, freshwater connections and the living population. Export a self-contained HTML snapshot from an existing save.
+- Enable experimental terrain change, atmosphere, groundwater, narrow upstream channels, tides, vegetation, ice, geology and cave chemistry when founding a world. Each model's assumptions and current verification are described in the [engine roadmap](WORLD_DYNAMICS.md).
+- Run the [Windows quick start](WINDOWS_QUICKSTART.md) from a portable engine ZIP. The reference run exercises 125 simulated days, inspection and save/resume.
+
+The Windows x64 package includes the terminal engine. The native viewer remains a development prototype. Upstream flow varies across terrain, aquifer and weather settings. Reproducible save replay is tested with the same build and environment. The established planet-scale and desktop game goals remain on the [roadmap](WORLD_DYNAMICS.md#engine-goals-and-remaining-work).

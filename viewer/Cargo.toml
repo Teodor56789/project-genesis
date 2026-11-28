@@ -1,0 +1,18 @@
+[package]
+name = "genesis-viewer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[dependencies]
+genesis-engine = { path = ".." }
+bevy = { version = "0.18.1", default-features = false, features = [
+    "std", "async_executor", "multi_threaded", "bevy_log", "bevy_winit",
+    "bevy_asset", "bevy_render", "bevy_core_pipeline", "bevy_pbr",
+    "bevy_text", "bevy_ui", "bevy_ui_render", "default_font", "x11",
+] }
+
+[profile.dev]
+debug = 0
+opt-level = 1
