@@ -203,11 +203,45 @@ impl Reach {
         &self.faces
     }
 
+    pub(crate) fn sections_mut(&mut self) -> &mut [Section] {
+        &mut self.sections
+    }
+
     /// Returns the signed water-equivalent metres moved at each face. Positive
     /// values flow from the lower cell index to the higher one. All requests
     /// use starting levels. Donors share available water and receivers share
     /// headroom. New water enters only after outgoing water has been removed.
     pub fn step(&mut self, water: &mut [Water], seconds: f64) -> Option<&[f64]> {
+        self.plan(water, seconds, 1.0)?;
+        self.incoming.fill(Water::default());
+        for (&(cells, _), transfer) in self.faces.iter().zip(&mut self.transfers) {
+            if *transfer != 0.0 {
+                let reverse = *transfer < 0.0;
+                let from = cells[usize::from(reverse)];
+                let to = cells[usize::from(!reverse)];
+                let depth = transfer.abs().min(water[from].depth);
+                if depth > 0.0 {
+                    let parcel = water[from].parcel(depth);
+                    water[from].remove(parcel);
+                    self.incoming[to].add(parcel);
+                }
+                *transfer = depth.copysign(*transfer);
+            }
+        }
+        for (store, incoming) in water.iter_mut().zip(self.incoming.iter().copied()) {
+            store.add(incoming);
+        }
+        Some(&self.transfers)
+    }
+
+    /// Plans transfers without moving material. A caller can apply these volumes
+    /// alongside its own solute and sediment routing using the same starting state.
+    pub(crate) fn plan(
+        &mut self,
+        water: &[Water],
+        seconds: f64,
+        donor_share: f64,
+    ) -> Option<&[f64]> {
         if water.len() != self.sections.len() {
             return None;
         }
@@ -217,7 +251,12 @@ impl Reach {
         }
         for (&(cells, face), transfer) in self.faces.iter().zip(&mut self.transfers) {
             let sections = cells.map(|i| self.sections[i]);
-            *transfer = face.request(sections, cells.map(|i| water[i].depth), seconds);
+            let request = face.request(sections, cells.map(|i| water[i].depth), seconds);
+            let donor = cells[usize::from(request < 0.0)];
+            *transfer = request
+                .abs()
+                .min(water[donor].depth * donor_share)
+                .copysign(request);
             if *transfer != 0.0 {
                 let from = cells[usize::from(*transfer < 0.0)];
                 self.demand[from] += transfer.abs();
@@ -266,26 +305,14 @@ impl Reach {
                 1.0
             };
         }
-        self.incoming.fill(Water::default());
         for (&(cells, _), transfer) in self.faces.iter().zip(&mut self.transfers) {
             if *transfer != 0.0 {
                 let reverse = *transfer < 0.0;
                 let from = cells[usize::from(reverse)];
                 let to = cells[usize::from(!reverse)];
-                let amount = (transfer.abs() / self.demand[from]
-                    * self.supply[from]
-                    * self.receiving_scale[to])
-                    .min(water[from].depth);
-                if amount > 0.0 {
-                    let parcel = water[from].parcel(amount);
-                    water[from].remove(parcel);
-                    self.incoming[to].add(parcel);
-                }
-                *transfer = if reverse { -amount } else { amount };
+                *transfer =
+                    *transfer / self.demand[from] * self.supply[from] * self.receiving_scale[to];
             }
-        }
-        for (store, incoming) in water.iter_mut().zip(self.incoming.iter().copied()) {
-            store.add(incoming);
         }
         Some(&self.transfers)
     }

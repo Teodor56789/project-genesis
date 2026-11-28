@@ -1,5 +1,12 @@
 # Genesis Engine changelog
 
+## Unreleased
+
+- The native viewer adds textured terrain and rock strata, canopy-based trees, animated water, visible surface ice, and blue fill lighting for night snapshots.
+- Shorelines blend into the shallows and show animated foam. Exposed rock bands follow irregular layers.
+- Click the world in the viewer to inspect the selected cell. Use a screenshot command to capture a saved scene.
+- Experimental `--shared-channel-flow` limits combined supply and receiving capacity at inland inset branches and confluences. Checkpoints created with this mode require an updated reader.
+
 ## 1.0.0
 
 The first headless release includes a 6.4 × 4.0 km demonstration with a river, freshwater lake, coastal shelf, permeable ground and an underground cave system. The reference run advances in 15-minute simulation ticks with day and night, a basic water cycle, salinity, and an aquatic test population with inheritance and mutation.

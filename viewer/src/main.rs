@@ -1,24 +1,31 @@
+mod inspection;
+mod surface;
 mod terrain;
 mod worker;
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use bevy::app::AppExit;
+use bevy::asset::embedded_asset;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::ImageFormat;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::pbr::MaterialPlugin;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{FileDragAndDrop, PresentMode, PrimaryWindow};
 use bevy::winit::{UpdateMode, WinitSettings};
 use genesis_engine::checkpoint;
 use genesis_engine::world::{TICKS_PER_DAY, World as SimWorld};
 
-const USAGE: &str = "Usage: genesis-viewer [checkpoint] [--vulkan | --dx12] [--static] [--engine <path>] [--world-dir <path>]";
-const SKY: Color = Color::srgb(0.11, 0.18, 0.21);
+const USAGE: &str = "Usage: genesis-viewer [checkpoint] [--vulkan | --dx12] [--static] [--engine <path>] [--world-dir <path>] [--screenshot <bmp>]";
+const SKY: Color = Color::srgb(0.15, 0.23, 0.26);
 
 #[derive(Default)]
 struct Options {
@@ -27,6 +34,7 @@ struct Options {
     static_snapshot: bool,
     engine: Option<PathBuf>,
     world_dir: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
 }
 
 impl Options {
@@ -44,14 +52,22 @@ impl Options {
                     });
                 }
                 Some("--static") => options.static_snapshot = true,
-                Some("--engine" | "--world-dir") => {
+                Some("--engine" | "--world-dir" | "--screenshot") => {
                     let path = args
                         .next()
                         .ok_or_else(|| format!("{} needs a path", arg.to_string_lossy()))?;
-                    if arg == "--engine" {
-                        options.engine = Some(path.into());
-                    } else {
-                        options.world_dir = Some(path.into());
+                    match arg.to_str() {
+                        Some("--engine") => options.engine = Some(path.into()),
+                        Some("--world-dir") => options.world_dir = Some(path.into()),
+                        _ => {
+                            let path = PathBuf::from(path);
+                            if path.extension().and_then(|extension| extension.to_str())
+                                != Some("bmp")
+                            {
+                                return Err("--screenshot needs a .bmp path".into());
+                            }
+                            options.screenshot = Some(path);
+                        }
                     }
                 }
                 Some(option) if option.starts_with('-') => {
@@ -92,6 +108,9 @@ enum Layer {
 #[derive(Component)]
 struct Status;
 
+#[derive(Resource)]
+struct Capture(PathBuf);
+
 #[derive(Component)]
 struct Orbit {
     center: Vec3,
@@ -103,10 +122,10 @@ struct Orbit {
 impl Default for Orbit {
     fn default() -> Self {
         Self {
-            center: Vec3::ZERO,
-            yaw: 0.16,
-            pitch: 0.79,
-            radius: 94.0,
+            center: Vec3::new(0.0, -1.7, 0.0),
+            yaw: -0.34,
+            pitch: 0.70,
+            radius: 84.0,
         }
     }
 }
@@ -155,94 +174,99 @@ fn run() -> Result<AppExit, String> {
         backends: options.backend.or(settings.backends),
         ..settings
     });
-    Ok(App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(RenderPlugin {
-                    render_creation: render,
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Genesis · Watershed".into(),
-                        resolution: (1200, 790).into(),
-                        present_mode: PresentMode::AutoVsync,
-                        ..default()
-                    }),
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(RenderPlugin {
+                render_creation: render,
+                synchronous_pipeline_compilation: options.screenshot.is_some(),
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Genesis · Watershed".into(),
+                    resolution: (1200, 790).into(),
+                    present_mode: PresentMode::AutoVsync,
                     ..default()
                 }),
+                ..default()
+            }),
+    )
+    .add_plugins(MaterialPlugin::<surface::SurfaceMaterial>::default())
+    .insert_resource(WinitSettings {
+        focused_mode: UpdateMode::Continuous,
+        unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(250)),
+    })
+    .insert_resource(ClearColor(SKY))
+    .insert_resource(Snapshot {
+        world,
+        follow: !options.static_snapshot,
+        path,
+        unavailable: false,
+        open_error: false,
+        needs_initial_load: false,
+    })
+    .insert_resource(worker)
+    .init_resource::<View>()
+    .init_resource::<inspection::VisibleSurface>()
+    .init_resource::<inspection::Selection>()
+    .add_systems(Startup, (setup, worker::setup, inspection::setup))
+    .add_systems(
+        Update,
+        (
+            open_dropped_checkpoint,
+            worker::poll,
+            worker::click,
+            poll_checkpoint,
+            orbit_camera,
+            controls,
+            update_layers,
+            update_lighting,
+            inspection::select,
+            inspection::update,
+            update_status,
+            worker::update_notice,
         )
-        .insert_resource(WinitSettings {
-            focused_mode: UpdateMode::Continuous,
-            unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(250)),
-        })
-        .insert_resource(ClearColor(SKY))
-        .insert_resource(Snapshot {
-            world,
-            follow: !options.static_snapshot,
-            path,
-            unavailable: false,
-            open_error: false,
-            needs_initial_load: false,
-        })
-        .insert_resource(worker)
-        .init_resource::<View>()
-        .add_systems(Startup, (setup, worker::setup))
-        .add_systems(
-            Update,
-            (
-                open_dropped_checkpoint,
-                worker::poll,
-                worker::click,
-                poll_checkpoint,
-                orbit_camera,
-                controls,
-                update_layers,
-                update_status,
-                worker::update_notice,
-            )
-                .chain(),
-        )
-        .run())
+            .chain(),
+    );
+    embedded_asset!(app, "surface.wgsl");
+    if let Some(path) = options.screenshot {
+        app.insert_resource(Capture(path))
+            .add_systems(Update, capture_screenshot);
+    }
+    Ok(app.run())
 }
 
 fn setup(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut surfaces: ResMut<Assets<surface::SurfaceMaterial>>,
     adapter: Res<RenderAdapterInfo>,
 ) {
     println!("Graphics adapter: {} ({:?})", adapter.name, adapter.backend);
     let orbit = Orbit::default();
     commands.spawn((
         Camera3d::default(),
-        Tonemapping::ReinhardLuminance,
+        Tonemapping::AcesFitted,
         orbit.transform(),
         orbit,
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 8_000.0,
             shadows_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, -0.8, -0.85, 0.0)),
+        Transform::default(),
     ));
     commands.spawn((
         Layer::Land,
         Mesh3d::default(),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            perceptual_roughness: 0.92,
-            ..default()
-        })),
+        MeshMaterial3d(surfaces.add(surface::material(false))),
     ));
     commands.spawn((
         Layer::Water,
         Mesh3d::default(),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            perceptual_roughness: 0.28,
-            reflectance: 0.36,
-            ..default()
-        })),
+        MeshMaterial3d(surfaces.add(surface::material(true))),
     ));
     commands.spawn((
         Layer::Life,
@@ -259,21 +283,59 @@ fn setup(
             top: px(18),
             left: px(20),
             padding: UiRect::axes(px(14), px(9)),
+            border_radius: BorderRadius::all(px(8)),
             ..default()
         },
-        BackgroundColor(Color::srgba(0.045, 0.095, 0.10, 0.88)),
+        BackgroundColor(Color::srgba(0.035, 0.07, 0.085, 0.92)),
         Text::default(),
         TextFont::from_font_size(17.0),
         TextColor(Color::srgb(0.92, 0.96, 0.88)),
         Status,
     ));
     commands.spawn((
-        Node { position_type: PositionType::Absolute, bottom: px(18), left: px(20), right: px(20), padding: UiRect::axes(px(14), px(9)), ..default() },
-        BackgroundColor(Color::srgba(0.045, 0.095, 0.10, 0.88)),
-        Text::new("Drop a .genesis file to open it\nDrag to orbit  |  Right-drag to pan  |  Scroll to zoom  |  R Reset  |  C Cave  |  L Life  |  T Saved lighting"),
-        TextFont::from_font_size(15.0),
+        Node { position_type: PositionType::Absolute, bottom: px(18), left: px(20), max_width: percent(94), padding: UiRect::axes(px(14), px(9)), border_radius: BorderRadius::all(px(8)), ..default() },
+        BackgroundColor(Color::srgba(0.035, 0.07, 0.085, 0.92)),
+        Text::new("Click to inspect  |  Drag to orbit  |  Right-drag to pan  |  Scroll to zoom\nR Reset  |  C Cave  |  L Life  |  T Saved lighting  |  Drop a .genesis file to open"),
+        TextFont::from_font_size(14.0),
         TextColor(Color::srgb(0.86, 0.92, 0.85)),
     ));
+}
+
+fn capture_screenshot(mut commands: Commands, capture: Option<Res<Capture>>, time: Res<Time>) {
+    let Some(capture) = capture.filter(|_| time.elapsed_secs() >= 5.0) else {
+        return;
+    };
+    let path = capture.0.clone();
+    commands.remove_resource::<Capture>();
+    commands.spawn(Screenshot::primary_window()).observe(
+        move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+            let result = event
+                .image
+                .clone()
+                .try_into_dynamic()
+                .map_err(|error| error.to_string())
+                .and_then(|image| {
+                    let format = ImageFormat::Bmp
+                        .as_image_crate_format()
+                        .expect("viewer enables BMP support");
+                    let mut file = File::create_new(&path).map_err(|error| error.to_string())?;
+                    image
+                        .to_rgb8()
+                        .write_to(&mut file, format)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(()) => {
+                    println!("Saved screenshot to {}", path.display());
+                    exit.write(AppExit::Success);
+                }
+                Err(error) => {
+                    eprintln!("Could not save screenshot to {}: {error}", path.display());
+                    exit.write(AppExit::error());
+                }
+            }
+        },
+    );
 }
 
 fn open_dropped_checkpoint(
@@ -383,15 +445,14 @@ fn update_layers(
     snapshot: Res<Snapshot>,
     view: Res<View>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut visible_surface: ResMut<inspection::VisibleSurface>,
     mut layers: Query<(&Layer, &mut Mesh3d, &mut Visibility)>,
-    sun: Single<&mut DirectionalLight>,
-    mut ambient: ResMut<GlobalAmbientLight>,
-    mut sky: ResMut<ClearColor>,
 ) {
     if !snapshot.is_changed() && !view.is_changed() {
         return;
     }
     let new = terrain::build(&snapshot.world, view.cave);
+    *visible_surface = new.visible_surface;
     let land = Some(meshes.add(new.land));
     let water = new.water.map(|mesh| meshes.add(mesh));
     let life = new.life.map(|mesh| meshes.add(mesh));
@@ -408,17 +469,43 @@ fn update_layers(
             Visibility::Hidden
         };
     }
+}
+
+fn update_lighting(
+    snapshot: Res<Snapshot>,
+    view: Res<View>,
+    sun: Single<(&mut DirectionalLight, &mut Transform)>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut sky: ResMut<ClearColor>,
+) {
+    if !snapshot.is_changed() && !view.is_changed() {
+        return;
+    }
     let light = if view.saved_light {
         snapshot.world.light() as f32
     } else {
         1.0
     };
-    sun.into_inner().illuminance = light * 8_000.0;
-    ambient.brightness = 28.0 + light * 157.0;
+    let (mut sun, mut transform) = sun.into_inner();
+    let phase = (snapshot.world.tick() % TICKS_PER_DAY) as f32 / TICKS_PER_DAY as f32;
+    let yaw = if view.saved_light {
+        (phase - 0.5) * 4.4
+    } else {
+        -0.85
+    };
+    let day_color = Color::srgb(1.0, 0.70 + 0.26 * light, 0.47 + 0.43 * light).to_linear();
+    let night_color = Color::srgb(0.48, 0.64, 0.92).to_linear();
+    let twilight = (light * 6.0).clamp(0.0, 1.0);
+    sun.illuminance = 1_400.0 + light * 8_600.0;
+    sun.color = night_color.mix(&day_color, twilight).into();
+    let pitch = -0.50 + twilight * (0.26 - light * 0.63);
+    transform.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    ambient.color = Color::srgb(0.73, 0.84, 1.0);
+    ambient.brightness = 65.0 + light * 205.0;
     sky.0 = Color::srgb(
-        0.025 + 0.085 * light,
-        0.039 + 0.141 * light,
-        0.073 + 0.137 * light,
+        0.025 + 0.125 * light,
+        0.039 + 0.191 * light,
+        0.073 + 0.187 * light,
     );
 }
 

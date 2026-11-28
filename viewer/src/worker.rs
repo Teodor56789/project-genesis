@@ -208,6 +208,7 @@ pub fn setup(mut commands: Commands) {
                             action,
                             Node {
                                 padding: UiRect::axes(px(12), px(7)),
+                                border_radius: BorderRadius::all(px(7)),
                                 ..default()
                             },
                             BackgroundColor(button_color(Interaction::None)),

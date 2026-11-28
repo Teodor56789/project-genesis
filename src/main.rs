@@ -61,6 +61,7 @@ Run options
   --bank-seepage        Let groundwater emerge along exposed banks in lower cells
   --bank-storage        Also let high river stages recharge exposed banks
   --inset-channels       Use narrow upstream channel storage and flow (new/bench)
+  --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
   --founding-air-pressure-pa N   Initial dry pressure with --atmosphere, default 100000
   --founding-o2-ppm N            Initial oxygen by mole, default 210000
   --founding-co2-ppm N           Initial carbon dioxide by mole, default 500
@@ -269,6 +270,10 @@ impl Options {
             }
             if name == "--inset-channels" && mode != "resume" {
                 options.processes.inset_channels = true;
+                continue;
+            }
+            if name == "--shared-channel-flow" && mode != "resume" {
+                options.processes.shared_channel_flow = true;
                 continue;
             }
             if name == "--atmosphere" && mode != "resume" {

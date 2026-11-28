@@ -29,6 +29,7 @@ Today the watershed includes elevation, water depth, river, freshwater lake, sal
 - [x] Validate narrow-channel storage and a separate flow opening in a controlled two-cell experiment. Check sill overtopping, stage equilibrium, water and solute conservation, and time-step refinement.
 - [x] Validate shared water supply at branches and shared receiving capacity at confluences. Confirm a fixed result when face inputs are reordered and carry dissolved material from the starting donor inventory.
 - [x] Couple inset channel storage and two-cell conveyance to an opt-in watershed. Track hydraulic depth, material volume and wetted area separately, and verify checkpoint replay and cell budgets.
+- [x] Apply shared supply and receiving limits within the opt-in inset reach, using current beds and the world material ledger. Verify a controlled confluence and sill change, split replay, day-50 budgets and an annual dry-down alongside the earlier inset model.
 - [x] Add independent fine and coarse sediment stores with different entrainment and settling rules. Both travel with runoff and landslides, and the 125-day estuary run conserved 14.4 million m³ of fine material and 4.8 million m³ of coarse material. The checkpoint replay matched byte-for-byte.
 - [x] Validate a controlled impoundment and breach. Compare a clear outlet with one blocked by settling sediment. Cut the sill in the blocked case and verify that pond water and dissolved salt move downstream while water, salt and sediment inventories balance. Report the current spill and coastal reference cells in basin inspection.
 - [x] Validate self-driven partial scour of an overtopped loose deposit. Compare the same reservoir with slower bed erosion and verify that a sill holds when water remains below its crest.
@@ -143,9 +144,10 @@ The engine already has checkpoints, deterministic local replay, checkpoint forks
 
 ### 8. Native game, hardware and public release
 
-The current Windows app is a native 3D technical prototype. It shows terrain and water derived from checkpoints, with an orbit camera, cave cutaway, life markers and basic worker controls. Vulkan and Direct3D 12 were tested on the project PC.
+The current Windows app is a native 3D prototype. It shows textured terrain, canopy-based tree geometry, simulated surface ice and animated water derived from checkpoints. It has an orbit camera, cave cutaway, life markers and basic worker controls. Vulkan and Direct3D 12 were tested on the project PC.
 
 - [x] Let users launch and resume repeatable reference and evolving watershed presets from the native viewer.
+- [x] Select visible terrain and water in the native scene and show measured elevation, salinity, water depth, groundwater head, population, and available canopy and ice data.
 - [ ] Develop the game's original visual identity and build a polished watershed scene with meaningful terrain materials, rock, vegetation, animated water, lighting, weather, readable movement, surface and underground views, and a usable world browser. Test camera and information design from whole watershed to individual habitat scale.
 - [ ] Finish presentation and interaction for observing worlds, configuring world presets, inspecting details, managing saves and experiments, and choosing how to participate. Add accessibility, resolution scaling, legible controls, performance presets and the audio needed for the intended experience.
 - [ ] Exercise real builds on additional AMD, NVIDIA and Intel graphics and AMD and Intel CPUs. Record minimum defaults and tested drivers and system setups. Benchmark live rendering and the GPU-free headless run separately. Evaluate the provisional 10% Busy and 50% Idle CPU limits, idle detection, and the 1–2 GiB memory target as the simulation grows.

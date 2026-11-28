@@ -56,6 +56,7 @@ const SEEDED_AQUIFER_FLAG: u64 = 1 << 21;
 const GRADED_SEDIMENT_FLAG: u64 = 1 << 22;
 const PLANT_DISPERSAL_FLAG: u64 = 1 << 23;
 const INSET_CHANNELS_FLAG: u64 = 1 << 24;
+const SHARED_CHANNEL_FLOW_FLAG: u64 = 1 << 25;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -324,6 +325,11 @@ fn encode(state: &State) -> Vec<u8> {
             }
             | if state.inset_channels {
                 INSET_CHANNELS_FLAG
+            } else {
+                0
+            }
+            | if state.shared_channel_flow {
+                SHARED_CHANNEL_FLOW_FLAG
             } else {
                 0
             };
@@ -761,6 +767,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let graded_sediment = flags & GRADED_SEDIMENT_FLAG != 0;
     let plant_dispersal = flags & PLANT_DISPERSAL_FLAG != 0;
     let inset_channels = flags & INSET_CHANNELS_FLAG != 0;
+    let shared_channel_flow = flags & SHARED_CHANNEL_FLOW_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -783,7 +790,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         }
         | GRADED_SEDIMENT_FLAG
         | PLANT_DISPERSAL_FLAG
-        | INSET_CHANNELS_FLAG;
+        | INSET_CHANNELS_FLAG
+        | SHARED_CHANNEL_FLOW_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -832,6 +840,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || graded_sediment
                 || plant_dispersal
                 || inset_channels)))
+        || (shared_channel_flow && !inset_channels)
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1406,6 +1415,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         bank_seepage,
         bank_storage,
         inset_channels,
+        shared_channel_flow,
         water: reservoirs,
         population,
         detritus,
@@ -1793,12 +1803,37 @@ mod tests {
         let bytes = encode(world.state());
         let mut restarted = decode(&bytes).unwrap();
         assert!(restarted.has_inset_channels());
+        assert!(!restarted.has_shared_channel_flow());
         assert_eq!(encode(restarted.state()), bytes);
         for _ in 0..13 {
             world.step();
             restarted.step();
         }
         assert_eq!(world.state(), restarted.state());
+    }
+
+    #[test]
+    fn shared_channel_flow_round_trips_as_the_only_extended_option() {
+        let mut world = World::with_processes(
+            73,
+            false,
+            crate::world::Processes {
+                shared_channel_flow: true,
+                ..crate::world::Processes::default()
+            },
+        );
+        for _ in 0..23 {
+            world.step();
+        }
+        let bytes = encode(world.state());
+        let mut resumed = decode(&bytes).unwrap();
+        assert!(resumed.has_inset_channels() && resumed.has_shared_channel_flow());
+        assert_eq!(encode(resumed.state()), bytes);
+        for _ in 0..96 {
+            world.step();
+            resumed.step();
+        }
+        assert_eq!(encode(world.state()), encode(resumed.state()));
     }
 
     #[test]
@@ -1813,6 +1848,7 @@ mod tests {
             bank_seepage: true,
             bank_storage: true,
             inset_channels: true,
+            shared_channel_flow: true,
             nutrients: true,
             geomorphology: true,
             graded_sediment: true,
@@ -1862,6 +1898,7 @@ mod tests {
         assert!(restarted.has_bank_seepage());
         assert!(restarted.has_bank_storage());
         assert!(restarted.has_inset_channels());
+        assert!(restarted.has_shared_channel_flow());
         assert!(restarted.has_seasons());
         assert!(restarted.heat().unwrap().has_finite_rain_evaporation());
         assert!(restarted.landslides().is_some());

@@ -14,6 +14,8 @@ The [changelog](CHANGELOG.md) describes the headless 1.0.0 release.
 
 The game will run in its own desktop application, starting with Windows. The HTML checkpoint report is a development tool for inspecting simulation data. The first graphical milestone is one watershed in an original stylized 3D scene with sculpted terrain, visible river and coastal water, day and night lighting, and a camera that can move from the whole watershed down to individual habitats. A cutaway can expose the cave and groundwater without obscuring the surface scene.
 
+For the final art direction, aim for richer 3D materials, lighting and geometry that stay readable at habitat scale as well as from above.
+
 The renderer prototype is a separate native client built with Bevy and `wgpu`. The Rust simulation remains headless. The simulation worker owns its ticks and saves independently of the desktop window.
 
 ### Native viewer prototype
@@ -36,9 +38,11 @@ At the same day and cell, an otherwise identical fixed-wind run held 52 mm. Over
 
 Use **Pause** to request a save and stop, or **Resume** to continue the selected world from its latest save with its original processes. New worlds go in `%LOCALAPPDATA%\Genesis\Worlds` on Windows. Use `--world-dir <path>` to choose where the app creates them. The viewer looks for the worker alongside its executable or in the engine's release build folder. Use `--engine <path>` to point to a different worker executable. Desktop-launched workers publish saves every five seconds and keep their logs beside the checkpoint.
 
-Drag with the left mouse button to orbit, right-drag to pan, or scroll to zoom. Press **C** to open the cave cutaway, **L** for organism markers, **T** for the saved daylight level, or **R** to reset the camera. Elevation is exaggerated for readability. The terrain and water shapes come from the loaded world, while the lighting and colors are presentation choices.
+Click terrain or water to inspect its elevation, depth, salinity, water table, and local population. Where the save tracks canopy or ice, the panel shows those too. Drag with the left mouse button to orbit, right-drag to pan, or scroll to zoom. Press **C** to open the cave cutaway, **L** for organism markers, **T** for the saved daylight level, or **R** to reset the camera. Elevation is exaggerated for readability. The terrain and water shapes come from the loaded world, while the lighting and colors are presentation choices.
 
-Where the simulation carries suspended sediment, the viewer tints the water toward brown according to its concentration. Finer material has more influence on the tint. Clear water retains its salinity and depth colors.
+The viewer shades land with surface texture and visible strata along exposed edges. In worlds that track vegetation, local canopy cover controls the distribution of stylized tree geometry. Water clips against the terrain and has animated ripples. Interpolated shoreline depth adds a shallow-water gradient and subtle foam, stronger along saltwater banks. Salinity, depth and suspended sediment affect the water color. Ice from the optional freezing model fades out ripples and lightens the surface. These details are rendered from the snapshot without advancing the simulation.
+
+Use `--screenshot preview.bmp` with a checkpoint path to capture the opening view into a new file and close the viewer. Use `--static` to hold that snapshot for the capture.
 
 The viewer uses automatic graphics adapter selection. Pass `--vulkan` or `--dx12` to exercise a specific graphics API. The renderer logs its active adapter at startup. Hardware support depends on the OS, graphics API and driver. There is no vendor check in the viewer or CPU simulation.
 
@@ -142,7 +146,13 @@ Found a world with **--inset-channels** to use experimental 10 m wide channels i
 
 The checkpoint remembers the mode and requires a build that understands it. CSV inspection adds `surface_water_equivalent_m`, `surface_wetted_fraction` and `inset_channel`. The usual depth column and wet-path thresholds use hydraulic depth. Budget volumes continue to use water-equivalent storage. The viewer uses the depth while drawing at cell resolution.
 
-Channel dimensions and friction are provisional. The full map applies the two-cell face law through its existing routing limits. The library's closed-reach experiment also handles shared donor limits and receiving capacity across branches and confluences. Applying those coupled limits together with all the map's other flows remains in development.
+Channel dimensions and friction are provisional. Use **--shared-channel-flow** with `new` or `bench` to enable inset geometry and share supply and receiving capacity across connected inset faces. The solver uses current bed elevations, so erosion or deposition can change the reaches that pass water during a tick. It hands the bounded volumes to the same material transport as the rest of the map. Banks, runoff outside the inset reach and other water stores can also change final stages. The checkpoint records the new setting and requires a reader that supports it.
+
+```powershell
+& $engine new runs\shared-73.genesis --shared-channel-flow --tributary-terrain --regional-air --bank-storage --seasons --tides --no-life --seed 73 --ticks 4800
+```
+
+In a seed-73 test year, the shared mode kept a qualifying freshwater connection to the lake at 99 daily samples compared with 96 under the earlier inset setting. The outlet first sampled dry on day 140 in both runs.
 
 ### Optional evolving terrain
 

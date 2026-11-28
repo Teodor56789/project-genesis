@@ -393,6 +393,9 @@ pub fn describe(world: &World) {
     if world.has_inset_channels() {
         println!("Upstream river cells use inset channel storage and hydraulic depth.");
     }
+    if world.has_shared_channel_flow() {
+        println!("Inset channel branches and confluences share flow limits.");
+    }
     println!(
         "Day {} | light {:.3} | population {} | births {} | deaths {} | mutated offspring {} | highest living generation {}",
         world.tick() / TICKS_PER_DAY,

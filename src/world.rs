@@ -5,7 +5,7 @@ use crate::atmosphere::{Atmosphere, FoundingAir, GasScratch};
 use crate::canopy::{
     Canopy, CanopyField, Conditions, NUTRIENT_KG_PER_MOL, WATER_DEPTH_PER_MOL, rooted_habitat,
 };
-use crate::channel::{Face as ChannelFace, Section};
+use crate::channel::{Face as ChannelFace, Reach, Section};
 use crate::crust::Crust;
 use crate::geomorphology::{Geomorphology, Scratch};
 use crate::heat::{Heat, SurfaceForcing};
@@ -37,6 +37,7 @@ const CAVE_PRESSURE_STORAGE: f64 = 0.05;
 pub const WET: f64 = 0.015;
 const CHANNEL_WIDTH_M: f64 = 10.0;
 const CHANNEL_BANKFULL_M: f64 = 0.5;
+const ROUTE_DONOR_SHARE: f64 = 0.14;
 pub const NUTRIENT_CAPACITY: f64 = 0.00012;
 const BIRTH_NUTRIENT: f64 = 0.00010;
 
@@ -391,6 +392,77 @@ struct Link {
     mixing: f64,
 }
 
+struct ChannelRouting {
+    reach: Reach,
+    cells: Vec<usize>,
+    link_indices: Vec<usize>,
+    water: Vec<Water>,
+}
+
+impl ChannelRouting {
+    fn new(terrain: &[Tile], links: &[Link], face: ChannelFace) -> Self {
+        let mut sections = Vec::new();
+        let mut cells = Vec::new();
+        let mut lookup = vec![None; terrain.len()];
+        for (cell, tile) in terrain.iter().enumerate() {
+            if let Some(section) = tile.section() {
+                lookup[cell] = Some(sections.len());
+                sections.push(section);
+                cells.push(cell);
+            }
+        }
+        let mut link_indices = Vec::new();
+        let mut faces = Vec::new();
+        for (index, link) in links.iter().enumerate() {
+            if matches!(link.flux, Flux::Runoff)
+                && let (Some(a), Some(b)) = (lookup[link.a.0], lookup[link.b.0])
+            {
+                link_indices.push(index);
+                faces.push(([a, b], face));
+            }
+        }
+        // World links visit ascending cells, east before south. Reach keeps
+        // that same endpoint order, so each discharge maps to its original link.
+        debug_assert!(faces.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let water = vec![Water::default(); cells.len()];
+        let reach = Reach::new(sections, faces).expect("unique inset links");
+        Self {
+            reach,
+            cells,
+            link_indices,
+            water,
+        }
+    }
+
+    fn plan(
+        &mut self,
+        terrain: &[Tile],
+        previous: &[[Water; 4]],
+    ) -> impl Iterator<Item = (usize, f64)> + '_ {
+        for ((&cell, section), water) in self
+            .cells
+            .iter()
+            .zip(self.reach.sections_mut())
+            .zip(&mut self.water)
+        {
+            *section = terrain[cell].section().expect("inset reach cell");
+            *water = previous[cell][SURFACE];
+        }
+        let transfers = self
+            .reach
+            .plan(
+                &self.water,
+                (MINUTES_PER_TICK * 60) as f64,
+                ROUTE_DONOR_SHARE,
+            )
+            .expect("one water store per channel section");
+        self.link_indices
+            .iter()
+            .copied()
+            .zip(transfers.iter().copied())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub(crate) tick: u64,
@@ -404,6 +476,7 @@ pub struct State {
     pub(crate) bank_seepage: bool,
     pub(crate) bank_storage: bool,
     pub(crate) inset_channels: bool,
+    pub(crate) shared_channel_flow: bool,
     pub(crate) water: Vec<[Water; 4]>,
     pub(crate) population: Vec<Organism>,
     pub(crate) detritus: Option<Vec<f64>>,
@@ -443,6 +516,7 @@ pub struct Processes {
     pub bank_seepage: bool,
     pub bank_storage: bool,
     pub inset_channels: bool,
+    pub shared_channel_flow: bool,
     pub nutrients: bool,
     pub geomorphology: bool,
     pub graded_sediment: bool,
@@ -482,6 +556,7 @@ pub struct World {
     terrain: Vec<Tile>,
     links: Vec<Link>,
     channel_face: Option<ChannelFace>,
+    channel_routing: Option<ChannelRouting>,
     neighbors: Vec<[Option<usize>; 4]>,
     previous: Vec<[Water; 4]>,
     heads: Vec<[f64; 4]>,
@@ -811,7 +886,8 @@ impl World {
             seeded_aquifer: processes.seeded_aquifer,
             bank_seepage: processes.bank_seepage || processes.bank_storage,
             bank_storage: processes.bank_storage,
-            inset_channels: processes.inset_channels,
+            inset_channels: processes.inset_channels || processes.shared_channel_flow,
+            shared_channel_flow: processes.shared_channel_flow,
             water: Vec::with_capacity(CELLS),
             population: Vec::with_capacity(if life { 2 * CELLS } else { 0 }),
             detritus: nutrient_cycle.then(|| vec![0.001; CELLS]),
@@ -1112,11 +1188,15 @@ impl World {
             ChannelFace::new(f64::MIN, CHANNEL_WIDTH_M, CELL_METRES, 0.035)
                 .expect("channel face geometry")
         });
+        let channel_routing = state.shared_channel_flow.then(|| {
+            ChannelRouting::new(&terrain, &links, channel_face.expect("shared inset flow"))
+        });
         Self {
             state,
             terrain,
             links,
             channel_face,
+            channel_routing,
             neighbors,
             previous: vec![[Water::default(); 4]; CELLS],
             heads: vec![[0.0; 4]; CELLS],
@@ -1170,6 +1250,10 @@ impl World {
     }
     pub fn has_inset_channels(&self) -> bool {
         self.state.inset_channels
+    }
+
+    pub fn has_shared_channel_flow(&self) -> bool {
+        self.state.shared_channel_flow
     }
     pub fn terrain(&self) -> &[Tile] {
         &self.terrain
@@ -1944,9 +2028,14 @@ impl World {
             None
         };
 
+        let mut channel_transfers = self
+            .channel_routing
+            .as_mut()
+            .map(|routing| routing.plan(&self.terrain, &self.previous).peekable());
+
         // Evaluate every link from one snapshot. The per-link limits keep the
         // sum of outgoing water and salt independently below the donor inventory.
-        for link in &self.links {
+        for (link_index, link) in self.links.iter().enumerate() {
             let (i, l) = link.a;
             let (j, r) = link.b;
             if l == AIR
@@ -1989,7 +2078,12 @@ impl World {
             let bank = matches!(link.flux, Flux::Seepage);
             let surface_face = self.channel_face.filter(|_| l == SURFACE && r == SURFACE);
             let mut isolated_bank = false;
-            let flow = if bank {
+            let shared_flow = channel_transfers
+                .as_mut()
+                .and_then(|transfers| transfers.next_if(|(index, _)| *index == link_index));
+            let flow = if let Some((_, depth)) = shared_flow {
+                depth
+            } else if bank {
                 exposed_bank_flow(
                     self.terrain[i],
                     self.heads[i][l],
@@ -2063,7 +2157,7 @@ impl World {
             let donor = self.previous[from.0][from.1];
             // Each liquid reservoir can donate to at most four bank faces,
             // in addition to its ordinary routing links.
-            let donor_share = if bank { 0.04 } else { 0.14 };
+            let donor_share = if bank { 0.04 } else { ROUTE_DONOR_SHARE };
             let depth = flow.abs().min(donor.depth * donor_share);
             if depth > 0.0 {
                 let parcel = donor.parcel(depth);
@@ -2448,6 +2542,90 @@ mod tests {
             assert!(sent <= 0.00025 + 1e-12);
         }
     }
+
+    fn five_cell_channel(shared_channel_flow: bool) -> (World, usize, [usize; 4]) {
+        let center = index(5, 20);
+        let arms = [center - 1, center + 1, center - WIDTH, center + WIDTH];
+        let mut world = World::with_processes(
+            42,
+            false,
+            Processes {
+                inset_channels: true,
+                shared_channel_flow,
+                ..Processes::default()
+            },
+        );
+        world.links.retain(|link| {
+            matches!(link.flux, Flux::Runoff)
+                && ((link.a.0 == center && arms.contains(&link.b.0))
+                    || (link.b.0 == center && arms.contains(&link.a.0)))
+        });
+        assert_eq!(world.links.len(), 4);
+        world.state.water.fill([Water::default(); 4]);
+        for (cell, tile) in world.terrain.iter_mut().enumerate() {
+            tile.inset_channel = cell == center || arms.contains(&cell);
+            if tile.inset_channel {
+                tile.bed = 0.0;
+            }
+        }
+        world.channel_routing = shared_channel_flow.then(|| {
+            ChannelRouting::new(&world.terrain, &world.links, world.channel_face.unwrap())
+        });
+        (world, center, arms)
+    }
+
+    #[test]
+    fn shared_channels_limit_the_combined_flow_into_a_confluence() {
+        for shared in [false, true] {
+            let (mut world, center, arms) = five_cell_channel(shared);
+            for cell in arms {
+                world.state.water[cell][SURFACE] = Water {
+                    depth: 0.050,
+                    salt: 0.050,
+                    nutrient: 0.0004,
+                };
+            }
+            world.state.water[center][SURFACE].depth = 0.045;
+            let before = world.inventory();
+            let mut budgets = vec![CellBudget::default(); CELLS];
+            world.route::<true>(&mut budgets);
+            let after = world.inventory();
+            assert!((after.depth - before.depth).abs() < 1e-12);
+            assert!((after.salt - before.salt).abs() < 1e-12);
+            assert!((after.nutrient - before.nutrient).abs() < 1e-12);
+            let received = budgets[center].routed[SURFACE];
+            assert!(received.depth > 0.0 && received.salt > 0.0 && received.nutrient > 0.0);
+            let stage = |cell: usize| {
+                world.terrain[cell]
+                    .section()
+                    .unwrap()
+                    .stage_m(world.water()[cell][SURFACE].depth)
+            };
+            assert_eq!(
+                arms.iter().all(|&cell| stage(center) <= stage(cell)),
+                shared
+            );
+        }
+    }
+
+    #[test]
+    fn shared_channels_rebuild_sections_after_a_bed_moves() {
+        let (mut world, center, arms) = five_cell_channel(true);
+        let high_arm = arms[1];
+        // Add a new sill after constructing the reach. Other arms still draw
+        // water, but their combined withdrawal must respect the active sill.
+        world.terrain[high_arm].bed = 0.50;
+        world.state.water[center][SURFACE].depth = 0.060;
+        let mut budgets = vec![CellBudget::default(); CELLS];
+        world.route::<true>(&mut budgets);
+        assert!(world.water()[high_arm][SURFACE].depth > 0.0);
+        assert!(world.water()[center][SURFACE].depth >= 0.050 - 1e-12);
+        assert!(
+            arms.into_iter()
+                .all(|cell| budgets[cell].routed[SURFACE].depth > 0.0)
+        );
+    }
+
     use crate::geomorphology::FOUNDING_SOIL;
 
     #[test]
