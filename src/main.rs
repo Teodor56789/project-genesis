@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use genesis_engine::atmosphere::FoundingAir;
 use genesis_engine::checkpoint::{self, Session};
-use genesis_engine::world::{Processes, World};
+use genesis_engine::world::{InsetChannelWidth, Processes, World};
 use inspect::describe;
 
 const MIB: u64 = 1024 * 1024;
@@ -61,6 +61,7 @@ Run options
   --bank-seepage        Let groundwater emerge along exposed banks in lower cells
   --bank-storage        Also let high river stages recharge exposed banks
   --inset-channels       Use narrow upstream channel storage and flow (new/bench)
+  --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
   --founding-air-pressure-pa N   Initial dry pressure with --atmosphere, default 100000
   --founding-o2-ppm N            Initial oxygen by mole, default 210000
@@ -404,6 +405,12 @@ impl Options {
                     options.processes.regional_air_humidity_percent = Some(value as u8);
                 }
                 "--ticks" => options.ticks = Some(value),
+                "--channel-width-m" if mode != "resume" => {
+                    options.processes.channel_width =
+                        Some(InsetChannelWidth::new(value).ok_or_else(|| {
+                            usage("channel width must be between 1 and 100 metres")
+                        })?);
+                }
                 "--seed" if mode != "resume" => options.seed = value,
                 "--cpu-percent" if (1..=100).contains(&value) => options.cpu.busy = value as u8,
                 "--idle-cpu-percent" if (1..=100).contains(&value) => idle = Some(value as u8),

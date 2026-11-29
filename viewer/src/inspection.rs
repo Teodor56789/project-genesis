@@ -153,6 +153,16 @@ pub fn update(
         tile.bed,
         head,
     );
+    if tile.inset_channel
+        && let Some(width) = world.inset_channel_width()
+    {
+        let area = tile.surface_wetted_fraction(stores[SURFACE].depth) * 100.0;
+        text.0.push_str(&format!(
+            "\nChannel     {} m wide | {:.0}% wetted area",
+            width.metres(),
+            area
+        ));
+    }
     let ice = world.ice().map_or(0.0, |ice| ice.depth(cell));
     if ice > 0.0 {
         text.0.push_str(&format!(
@@ -235,6 +245,25 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(marker).unwrap(),
             Visibility::Visible
+        );
+
+        use genesis_engine::world::{InsetChannelWidth, Processes, World, index};
+        app.world_mut().resource_mut::<Snapshot>().world = World::with_processes(
+            42,
+            false,
+            Processes {
+                channel_width: InsetChannelWidth::new(25),
+                ..Processes::default()
+            },
+        );
+        app.world_mut().resource_mut::<Selection>().0 = Some(index(5, 20));
+        app.update();
+        assert!(
+            app.world()
+                .get::<Text>(panel)
+                .unwrap()
+                .0
+                .contains("25 m wide | 100% wetted area")
         );
 
         app.world_mut().resource_mut::<Selection>().0 = None;

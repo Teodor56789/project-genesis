@@ -35,11 +35,27 @@ const REFERENCE_SATURATED_DEPTH: f64 = 1.60 / YIELD;
 pub(crate) const CAVE_VOID_FRACTION: f64 = 0.24;
 const CAVE_PRESSURE_STORAGE: f64 = 0.05;
 pub const WET: f64 = 0.015;
-const CHANNEL_WIDTH_M: f64 = 10.0;
 const CHANNEL_BANKFULL_M: f64 = 0.5;
 const ROUTE_DONOR_SHARE: f64 = 0.14;
 pub const NUTRIENT_CAPACITY: f64 = 0.00012;
 const BIRTH_NUTRIENT: f64 = 0.00010;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InsetChannelWidth(u8);
+
+impl InsetChannelWidth {
+    pub const STANDARD: Self = Self(10);
+
+    pub fn new(metres: u64) -> Option<Self> {
+        (1..=CELL_METRES as u64)
+            .contains(&metres)
+            .then_some(Self(metres as u8))
+    }
+
+    pub const fn metres(self) -> u8 {
+        self.0
+    }
+}
 
 pub fn gravity() -> f64 {
     let gravitational_constant = 6.67430e-11;
@@ -191,12 +207,18 @@ pub struct Tile {
     pub cave_roof: Option<f64>,
     pub region: Region,
     pub inset_channel: bool,
+    channel_width: InsetChannelWidth,
 }
 
 impl Tile {
     fn section(self) -> Option<Section> {
         self.inset_channel.then(|| {
-            Section::new(self.bed, CHANNEL_WIDTH_M, CHANNEL_BANKFULL_M).expect("channel geometry")
+            Section::new(
+                self.bed,
+                f64::from(self.channel_width.metres()),
+                CHANNEL_BANKFULL_M,
+            )
+            .expect("channel geometry")
         })
     }
 
@@ -477,6 +499,7 @@ pub struct State {
     pub(crate) bank_storage: bool,
     pub(crate) inset_channels: bool,
     pub(crate) shared_channel_flow: bool,
+    pub(crate) channel_width: InsetChannelWidth,
     pub(crate) water: Vec<[Water; 4]>,
     pub(crate) population: Vec<Organism>,
     pub(crate) detritus: Option<Vec<f64>>,
@@ -517,6 +540,7 @@ pub struct Processes {
     pub bank_storage: bool,
     pub inset_channels: bool,
     pub shared_channel_flow: bool,
+    pub channel_width: Option<InsetChannelWidth>,
     pub nutrients: bool,
     pub geomorphology: bool,
     pub graded_sediment: bool,
@@ -772,6 +796,7 @@ fn terrain_at(x: usize, y: usize, layout: Option<&TerrainLayout>) -> Tile {
         cave_roof,
         region,
         inset_channel: false,
+        channel_width: InsetChannelWidth::STANDARD,
     }
 }
 
@@ -790,6 +815,7 @@ fn terrain_from_state(state: &State) -> Vec<Tile> {
     if state.inset_channels {
         for (i, tile) in terrain.iter_mut().enumerate() {
             tile.inset_channel = i % WIDTH < 30 && tile.region == Region::River;
+            tile.channel_width = state.channel_width;
         }
     }
     if let Some(crust) = &state.crust {
@@ -886,8 +912,13 @@ impl World {
             seeded_aquifer: processes.seeded_aquifer,
             bank_seepage: processes.bank_seepage || processes.bank_storage,
             bank_storage: processes.bank_storage,
-            inset_channels: processes.inset_channels || processes.shared_channel_flow,
+            inset_channels: processes.inset_channels
+                || processes.shared_channel_flow
+                || processes.channel_width.is_some(),
             shared_channel_flow: processes.shared_channel_flow,
+            channel_width: processes
+                .channel_width
+                .unwrap_or(InsetChannelWidth::STANDARD),
             water: Vec::with_capacity(CELLS),
             population: Vec::with_capacity(if life { 2 * CELLS } else { 0 }),
             detritus: nutrient_cycle.then(|| vec![0.001; CELLS]),
@@ -1185,8 +1216,13 @@ impl World {
             mixing: 0.0,
         });
         let channel_face = state.inset_channels.then(|| {
-            ChannelFace::new(f64::MIN, CHANNEL_WIDTH_M, CELL_METRES, 0.035)
-                .expect("channel face geometry")
+            ChannelFace::new(
+                f64::MIN,
+                f64::from(state.channel_width.metres()),
+                CELL_METRES,
+                0.035,
+            )
+            .expect("channel face geometry")
         });
         let channel_routing = state.shared_channel_flow.then(|| {
             ChannelRouting::new(&terrain, &links, channel_face.expect("shared inset flow"))
@@ -1250,6 +1286,12 @@ impl World {
     }
     pub fn has_inset_channels(&self) -> bool {
         self.state.inset_channels
+    }
+
+    pub fn inset_channel_width(&self) -> Option<InsetChannelWidth> {
+        self.state
+            .inset_channels
+            .then_some(self.state.channel_width)
     }
 
     pub fn has_shared_channel_flow(&self) -> bool {

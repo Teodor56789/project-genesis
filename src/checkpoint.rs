@@ -21,8 +21,8 @@ use crate::slope::Landslides;
 use crate::soil_heat::Soil;
 use crate::volcanism::Volcanism;
 use crate::world::{
-    AIR, CAVE, CELLS, FLUX_NAMES, Genome, NUTRIENT_CAPACITY, Organism, SIMPLE_FLUX_COUNT, State,
-    TICKS_PER_DAY, WIDTH, Water, World,
+    AIR, CAVE, CELLS, FLUX_NAMES, Genome, InsetChannelWidth, NUTRIENT_CAPACITY, Organism,
+    SIMPLE_FLUX_COUNT, State, TICKS_PER_DAY, WIDTH, Water, World,
 };
 
 const MAGIC: &[u8; 8] = b"GENESIS\x04";
@@ -57,6 +57,7 @@ const GRADED_SEDIMENT_FLAG: u64 = 1 << 22;
 const PLANT_DISPERSAL_FLAG: u64 = 1 << 23;
 const INSET_CHANNELS_FLAG: u64 = 1 << 24;
 const SHARED_CHANNEL_FLOW_FLAG: u64 = 1 << 25;
+const CHANNEL_WIDTH_FLAG: u64 = 1 << 26;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -374,7 +375,14 @@ fn encode(state: &State) -> Vec<u8> {
                 EXTENDED_MAGIC
             },
         );
-        put_integer(&mut bytes, flags);
+        let custom_width = state.channel_width != InsetChannelWidth::STANDARD;
+        put_integer(
+            &mut bytes,
+            flags | if custom_width { CHANNEL_WIDTH_FLAG } else { 0 },
+        );
+        if custom_width {
+            put_integer(&mut bytes, u64::from(state.channel_width.metres()));
+        }
     } else if state.vegetation.is_some() {
         let flags = u8::from(geomorphology)
             | (u8::from(state.crust.is_some()) << 1)
@@ -768,6 +776,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let plant_dispersal = flags & PLANT_DISPERSAL_FLAG != 0;
     let inset_channels = flags & INSET_CHANNELS_FLAG != 0;
     let shared_channel_flow = flags & SHARED_CHANNEL_FLOW_FLAG != 0;
+    let custom_channel_width = flags & CHANNEL_WIDTH_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -791,7 +800,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | GRADED_SEDIMENT_FLAG
         | PLANT_DISPERSAL_FLAG
         | INSET_CHANNELS_FLAG
-        | SHARED_CHANNEL_FLOW_FLAG;
+        | SHARED_CHANNEL_FLOW_FLAG
+        | CHANNEL_WIDTH_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -840,7 +850,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || graded_sediment
                 || plant_dispersal
                 || inset_channels)))
-        || (shared_channel_flow && !inset_channels)
+        || ((shared_channel_flow || custom_channel_width) && !inset_channels)
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -872,6 +882,13 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     if extended {
         integer(&mut input)?;
     }
+    let channel_width = if custom_channel_width {
+        InsetChannelWidth::new(integer(&mut input)?)
+            .filter(|width| *width != InsetChannelWidth::STANDARD)
+            .ok_or_else(|| invalid("invalid custom channel width"))?
+    } else {
+        InsetChannelWidth::STANDARD
+    };
     let tick = integer(&mut input)?;
     let rng = integer(&mut input)?;
     let next_id = integer(&mut input)?;
@@ -1416,6 +1433,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         bank_storage,
         inset_channels,
         shared_channel_flow,
+        channel_width,
         water: reservoirs,
         population,
         detritus,
@@ -1837,6 +1855,61 @@ mod tests {
     }
 
     #[test]
+    fn custom_channel_width_preserves_material_and_replays() {
+        use crate::world::{Processes, SURFACE, index};
+
+        for shared in [false, true] {
+            let settings = Processes {
+                inset_channels: true,
+                shared_channel_flow: shared,
+                ..Processes::default()
+            };
+            let standard = World::with_processes(73, false, settings);
+            let explicit = World::with_processes(
+                73,
+                false,
+                Processes {
+                    channel_width: Some(InsetChannelWidth::STANDARD),
+                    ..settings
+                },
+            );
+            assert_eq!(encode(standard.state()), encode(explicit.state()));
+
+            let width = InsetChannelWidth::new(25);
+            let mut world = World::with_processes(
+                73,
+                false,
+                Processes {
+                    inset_channels: false,
+                    channel_width: width,
+                    ..settings
+                },
+            );
+            let i = index(5, 20);
+            let storage = standard.water()[i][SURFACE].depth;
+            assert!(
+                world.terrain()[i].surface_depth(storage)
+                    < standard.terrain()[i].surface_depth(storage)
+            );
+            assert_eq!(world.terrain()[i].surface_wetted_fraction(0.001), 0.25);
+            assert_eq!(world.water(), standard.water());
+            for _ in 0..23 {
+                world.step();
+            }
+            let bytes = encode(world.state());
+            let mut resumed = decode(&bytes).unwrap();
+            assert_eq!(resumed.inset_channel_width(), width);
+            assert_eq!(resumed.has_shared_channel_flow(), shared);
+            assert_eq!(encode(resumed.state()), bytes);
+            for _ in 0..96 {
+                world.step();
+                resumed.step();
+            }
+            assert_eq!(encode(world.state()), encode(resumed.state()));
+        }
+    }
+
+    #[test]
     fn seasonal_watershed_replays_with_all_optional_processes() {
         let processes = crate::world::Processes {
             seeded_terrain: true,
@@ -1849,6 +1922,7 @@ mod tests {
             bank_storage: true,
             inset_channels: true,
             shared_channel_flow: true,
+            channel_width: InsetChannelWidth::new(25),
             nutrients: true,
             geomorphology: true,
             graded_sediment: true,

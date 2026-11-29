@@ -390,8 +390,11 @@ pub fn describe(world: &World) {
     } else if world.has_bank_seepage() {
         println!("Groundwater can emerge across exposed banks into lower surface cells.");
     }
-    if world.has_inset_channels() {
-        println!("Upstream river cells use inset channel storage and hydraulic depth.");
+    if let Some(width) = world.inset_channel_width() {
+        println!(
+            "Upstream river cells use {} m inset channels and hydraulic depth.",
+            width.metres()
+        );
     }
     if world.has_shared_channel_flow() {
         println!("Inset channel branches and confluences share flow limits.");

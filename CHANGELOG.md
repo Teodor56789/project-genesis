@@ -6,6 +6,7 @@
 - Shorelines blend into the shallows and show animated foam. Exposed rock bands follow irregular layers.
 - Click the world in the viewer to inspect the selected cell. Use a screenshot command to capture a saved scene.
 - Experimental `--shared-channel-flow` limits combined supply and receiving capacity at inland inset branches and confluences. Checkpoints created with this mode require an updated reader.
+- Experimental `--channel-width-m` varies upstream inset width for controlled comparisons of storage and flow. Nonstandard widths persist across save and resume.
 
 ## 1.0.0
 
