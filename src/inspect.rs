@@ -210,6 +210,7 @@ enum Layer {
     Plants,
     Heat,
     Ice,
+    Snow,
 }
 
 impl Layer {
@@ -227,8 +228,9 @@ impl Layer {
             Some("plants") => Ok(Some(Self::Plants)),
             Some("heat") => Ok(Some(Self::Heat)),
             Some("ice") => Ok(Some(Self::Ice)),
+            Some("snow") => Ok(Some(Self::Snow)),
             _ => Err(usage(
-                "map layer must be water, salt, cave, life, terrain, plants, heat, or ice",
+                "map layer must be water, salt, cave, life, terrain, plants, heat, ice, or snow",
             )),
         }
     }
@@ -238,6 +240,7 @@ fn map(world: &World, layer: Layer, out: &mut impl Write) -> io::Result<()> {
     let vegetation = world.vegetation();
     let heat = world.heat();
     let ice = world.ice();
+    let snow = world.snow();
     let legend = match layer {
         Layer::Water => "Water    . dry   : wet land   r river   L lake   ~ coast",
         Layer::Salt => "Salinity . dry   f <0.5   b 0.5–25   s 25–40   ! ≥40 kg/m³",
@@ -258,6 +261,10 @@ fn map(world: &World, layer: Layer, out: &mut impl Write) -> io::Result<()> {
         Layer::Heat => "Heat     * <0°C   1 0–10°C   2 10–20°C   3 20–30°C   4 ≥30°C surface",
         Layer::Ice if ice.is_none() => return writeln!(out, "Ice is inactive in this checkpoint."),
         Layer::Ice => "Ice      . <0.1 mm   : 0.1–1 mm   + 1–10 mm   # ≥10 mm water equivalent",
+        Layer::Snow if snow.is_none() => {
+            return writeln!(out, "Snow is inactive in this checkpoint.");
+        }
+        Layer::Snow => "Snow     . <0.1 mm   : 0.1–1 mm   + 1–10 mm   # ≥10 mm water equivalent",
     };
     writeln!(out, "{legend}")?;
     let mut life = [None; WIDTH * HEIGHT];
@@ -331,6 +338,11 @@ fn map(world: &World, layer: Layer, out: &mut impl Write) -> io::Result<()> {
                     }
                     Layer::Ice => band_symbol(
                         ice.expect("active ice layer").depth(i),
+                        [0.0001, 0.001, 0.01],
+                        ['.', ':', '+', '#'],
+                    ),
+                    Layer::Snow => band_symbol(
+                        snow.expect("active snow layer").depth(i),
                         [0.0001, 0.001, 0.01],
                         ['.', ':', '+', '#'],
                     ),
@@ -685,6 +697,14 @@ pub fn describe(world: &World) {
             ice.melted_m * area
         );
     }
+    if let Some(snow) = world.snow() {
+        println!(
+            "Snow | stored {:.6} m³ water equivalent | snowfall {:.6} m³ | meltwater {:.6} m³",
+            snow.inventory() * area,
+            snow.fallen_m * area,
+            snow.melted_m * area
+        );
+    }
     if let Some(karst) = world.karst() {
         let [carbon, calcium, _] = karst.solute_inventory();
         println!(
@@ -812,6 +832,10 @@ fn csv(world: &World) -> io::Result<()> {
     let ice = world.ice();
     if ice.is_some() {
         write!(out, ",ice_water_equivalent_m")?;
+    }
+    let snow = world.snow();
+    if snow.is_some() {
+        write!(out, ",snow_water_equivalent_m")?;
     }
     let radiative_air = atmosphere.filter(|_| world.has_greenhouse());
     if radiative_air.is_some() {
@@ -995,6 +1019,9 @@ fn csv(world: &World) -> io::Result<()> {
         if let Some(ice) = ice {
             write!(out, ",{:.12e}", ice.depth(i))?;
         }
+        if let Some(snow) = snow {
+            write!(out, ",{:.12e}", snow.depth(i))?;
+        }
         if let Some(model) = radiative_air {
             let forcing = genesis_engine::greenhouse::longwave_adjustment_w_m2(model.cell(i).air);
             write!(out, ",{forcing:.9}")?;
@@ -1078,6 +1105,10 @@ struct RegionalWaterBudget {
     bank_storage_out: Water,
     max_water_error: f64,
     max_salt_error: f64,
+    snow_stored: f64,
+    snowfall: f64,
+    snowmelt: f64,
+    max_snow_error: f64,
 }
 
 fn cell_series_csv(
@@ -1380,9 +1411,15 @@ fn water_series_csv(
     x: RangeInclusive<usize>,
     y: RangeInclusive<usize>,
 ) -> io::Result<()> {
-    let header = "start_tick,end_tick,region,cells,wet_cells,mean_ground_head_m,rain_m3,surface_water_m3,surface_salt_kg,bank_seepage_in_m3,bank_seepage_in_salt_kg,bank_seepage_out_m3,bank_seepage_out_salt_kg,bank_storage_in_m3,bank_storage_in_salt_kg,bank_storage_out_m3,bank_storage_out_salt_kg,max_cell_water_error_m3,max_cell_salt_error_kg";
+    let mut header = String::from(
+        "start_tick,end_tick,region,cells,wet_cells,mean_ground_head_m,rain_m3,surface_water_m3,surface_salt_kg,bank_seepage_in_m3,bank_seepage_in_salt_kg,bank_seepage_out_m3,bank_seepage_out_salt_kg,bank_storage_in_m3,bank_storage_in_salt_kg,bank_storage_out_m3,bank_storage_out_salt_kg,max_cell_water_error_m3,max_cell_salt_error_kg",
+    );
+    let snowpack = world.snow().is_some();
+    if snowpack {
+        header.push_str(",snow_stored_m3,snowfall_m3,snowmelt_m3,max_cell_snow_error_m3");
+    }
     let area = CELL_METRES.powi(2);
-    replay_days(world, days, header, |out, start, world, budget| {
+    replay_days(world, days, &header, |out, start, world, budget| {
         let mut regions = [Region::Hills, Region::River, Region::Lake, Region::Coast]
             .map(|region| (region, RegionalWaterBudget::default()));
         for (i, (tile, cell)) in world.terrain().iter().zip(budget).enumerate() {
@@ -1400,6 +1437,13 @@ fn water_series_csv(
                 usize::from(tile.surface_depth(cell.final_water[SURFACE].depth) >= WET);
             region.ground_head += tile.ground_head(cell.final_water[GROUND].depth);
             region.rain += cell.rain.depth;
+            if snowpack {
+                region.snow_stored += cell.snow_final_m;
+                region.snowfall += cell.snowfall_m;
+                region.snowmelt += cell.snowmelt_m;
+                region.max_snow_error =
+                    region.max_snow_error.max(cell.snow_balance_error_m().abs());
+            }
             for (total, parcel) in [
                 (&mut region.surface, cell.final_water[SURFACE]),
                 (&mut region.bank_seepage_in, cell.bank_seepage_in),
@@ -1442,12 +1486,23 @@ fn water_series_csv(
                     parcel.salt * area
                 )?;
             }
-            writeln!(
+            write!(
                 out,
                 ",{:.12e},{:.12e}",
                 region.max_water_error * area,
                 region.max_salt_error * area
             )?;
+            if snowpack {
+                for value in [
+                    region.snow_stored,
+                    region.snowfall,
+                    region.snowmelt,
+                    region.max_snow_error,
+                ] {
+                    write!(out, ",{:.12e}", value * area)?;
+                }
+            }
+            writeln!(out)?;
         }
         Ok(())
     })
@@ -1529,6 +1584,7 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     let vegetation = world.vegetation().is_some();
     let tides = world.offshore().is_some();
     let ice = world.ice().is_some();
+    let snow = world.snow().is_some();
     let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
     let clouds = world.heat().and_then(|heat| heat.clouds()).is_some();
     let cloud_shading = world.heat().is_some_and(|heat| heat.has_cloud_shading());
@@ -1576,6 +1632,12 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     }
     if ice {
         write!(out, ",net_surface_frozen_m3")?;
+    }
+    if snow {
+        write!(
+            out,
+            ",snow_initial_m3,snow_final_m3,snowfall_m3,snowmelt_m3,snow_balance_error_m3"
+        )?;
     }
     if upper {
         write!(
@@ -1681,6 +1743,17 @@ fn budget_csv(mut world: World) -> io::Result<()> {
         }
         if ice {
             write!(out, ",{:.12e}", cell.frozen_surface_m * area)?;
+        }
+        if snow {
+            for value in [
+                cell.snow_initial_m,
+                cell.snow_final_m,
+                cell.snowfall_m,
+                cell.snowmelt_m,
+                cell.snow_balance_error_m(),
+            ] {
+                write!(out, ",{:.12e}", value * area)?;
+            }
         }
         if upper {
             for value in [

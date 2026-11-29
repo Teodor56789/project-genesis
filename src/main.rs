@@ -21,12 +21,12 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine --version
   genesis-engine new <checkpoint> [--seed N] [--no-life] [--nutrients] [--geomorphology] [--atmosphere] [--tectonics] [--volcanism] [--lava-flow] [--seasons] [--landslides] [--vegetation] [--tides] [--thermal] [--ice] [--greenhouse] [--karst] [--thermal-wind] [run options]
   genesis-engine resume <checkpoint> [run options]
-  genesis-engine inspect <checkpoint> [--map [water|salt|cave|life|terrain|plants|heat|ice] | --csv | --budget | --cell-series TICKS STEP X Y [X Y ...] | --flow-series DAYS east|south CUT FIRST LAST | --events | --basins | --basin-changes <later-checkpoint> | --html <new-file>]
+  genesis-engine inspect <checkpoint> [--map [water|salt|cave|life|terrain|plants|heat|ice|snow] | --csv | --budget | --cell-series TICKS STEP X Y [X Y ...] | --flow-series DAYS east|south CUT FIRST LAST | --events | --basins | --basin-changes <later-checkpoint> | --html <new-file>]
   genesis-engine inspect <checkpoint> --water-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --wet-path-series TICKS STEP START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --fresh-route START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --bank-series DAYS
-  genesis-engine watch <checkpoint> [water|salt|cave|life|terrain|plants|heat|ice]
+  genesis-engine watch <checkpoint> [water|salt|cave|life|terrain|plants|heat|ice|snow]
   genesis-engine pause <checkpoint>
   genesis-engine fork <source-checkpoint> <new-checkpoint>
   genesis-engine bench [run options] [--seed N] [--no-life] [--nutrients] [--geomorphology] [--atmosphere] [--tectonics] [--volcanism] [--lava-flow] [--seasons] [--landslides] [--vegetation] [--tides] [--thermal] [--ice] [--greenhouse] [--karst] [--thermal-wind]
@@ -62,6 +62,8 @@ Run options
   --bank-storage        Also let high river stages recharge exposed banks
   --inset-channels       Use narrow upstream channel storage and flow (new/bench)
   --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
+  --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
+  --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
   --founding-air-pressure-pa N   Initial dry pressure with --atmosphere, default 100000
   --founding-o2-ppm N            Initial oxygen by mole, default 210000
@@ -341,6 +343,10 @@ impl Options {
                 options.processes.ice = true;
                 continue;
             }
+            if name == "--snowpack" && mode != "resume" {
+                options.processes.snowpack = true;
+                continue;
+            }
             if name == "--greenhouse" && mode != "resume" {
                 options.processes.greenhouse = true;
                 continue;
@@ -383,6 +389,14 @@ impl Options {
             }
             if name == "--regional-air" && mode != "resume" {
                 options.processes.regional_air = true;
+                continue;
+            }
+            if name == "--climate-offset-k" && mode != "resume" {
+                options.processes.background_temperature_offset_k = args
+                    .next()
+                    .and_then(|arg| arg.to_str()?.parse::<i8>().ok())
+                    .filter(|offset| (-40..=40).contains(offset))
+                    .ok_or_else(|| usage("climate offset must be between -40 and 40 kelvin"))?;
                 continue;
             }
             let value = args

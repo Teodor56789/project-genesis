@@ -18,6 +18,7 @@ use crate::lava::{LavaCell, LavaField};
 use crate::magma::{Eruption, Geometry, Magma};
 use crate::offshore::Offshore;
 use crate::slope::Landslides;
+use crate::snow::Snow;
 use crate::soil_heat::Soil;
 use crate::volcanism::Volcanism;
 use crate::world::{
@@ -58,6 +59,7 @@ const PLANT_DISPERSAL_FLAG: u64 = 1 << 23;
 const INSET_CHANNELS_FLAG: u64 = 1 << 24;
 const SHARED_CHANNEL_FLOW_FLAG: u64 = 1 << 25;
 const CHANNEL_WIDTH_FLAG: u64 = 1 << 26;
+const SNOWPACK_FLAG: u64 = 1 << 27;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -378,7 +380,13 @@ fn encode(state: &State) -> Vec<u8> {
         let custom_width = state.channel_width != InsetChannelWidth::STANDARD;
         put_integer(
             &mut bytes,
-            flags | if custom_width { CHANNEL_WIDTH_FLAG } else { 0 },
+            flags
+                | if custom_width { CHANNEL_WIDTH_FLAG } else { 0 }
+                | if state.snow.is_some() {
+                    SNOWPACK_FLAG
+                } else {
+                    0
+                },
         );
         if custom_width {
             put_integer(&mut bytes, u64::from(state.channel_width.metres()));
@@ -601,6 +609,14 @@ fn encode(state: &State) -> Vec<u8> {
             put_integer(&mut bytes, amount.to_bits());
         }
     }
+    if let Some(snow) = &state.snow {
+        for amount in [snow.fallen_m, snow.melted_m] {
+            put_integer(&mut bytes, amount.to_bits());
+        }
+        for &amount in &snow.depth_m {
+            put_integer(&mut bytes, amount.to_bits());
+        }
+    }
     if let Some(karst) = &state.karst {
         for value in [
             karst.initial_calcite_mol_m2,
@@ -777,6 +793,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let inset_channels = flags & INSET_CHANNELS_FLAG != 0;
     let shared_channel_flow = flags & SHARED_CHANNEL_FLOW_FLAG != 0;
     let custom_channel_width = flags & CHANNEL_WIDTH_FLAG != 0;
+    let snowpack = flags & SNOWPACK_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -801,7 +818,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | PLANT_DISPERSAL_FLAG
         | INSET_CHANNELS_FLAG
         | SHARED_CHANNEL_FLOW_FLAG
-        | CHANNEL_WIDTH_FLAG;
+        | CHANNEL_WIDTH_FLAG
+        | SNOWPACK_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -851,6 +869,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || plant_dispersal
                 || inset_channels)))
         || ((shared_channel_flow || custom_channel_width) && !inset_channels)
+        || (snowpack && !thermal_condensation)
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1313,9 +1332,28 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     } else {
         None
     };
+    let snow = if snowpack {
+        let fallen_m = finite_nonnegative(&mut input)?;
+        let melted_m = finite_nonnegative(&mut input)?;
+        let depth_m = (0..CELLS)
+            .map(|_| finite_nonnegative(&mut input))
+            .collect::<io::Result<Vec<_>>>()?;
+        let snow = Snow {
+            depth_m,
+            fallen_m,
+            melted_m,
+        };
+        if (snow.inventory() - fallen_m + melted_m).abs() > 1e-8 * (fallen_m + melted_m) {
+            return Err(invalid("snowpack does not balance"));
+        }
+        Some(snow)
+    } else {
+        None
+    };
     if let Some(field) = &heat {
-        let energy =
-            field.inventory(&reservoirs) + ice.as_ref().map_or(0.0, Ice::latent_adjustment_j_m2);
+        let energy = field.inventory(&reservoirs)
+            + ice.as_ref().map_or(0.0, Ice::latent_adjustment_j_m2)
+            + snow.as_ref().map_or(0.0, Snow::latent_adjustment_j_m2);
         if (energy - field.initial_j_m2 - field.external_j_m2).abs() > 1e-8 * field.initial_j_m2 {
             return Err(invalid("heat inventory does not balance"));
         }
@@ -1450,6 +1488,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         heat,
         air_motion,
         ice,
+        snow,
         greenhouse,
         weather,
         thermal_condensation,
@@ -1910,6 +1949,65 @@ mod tests {
     }
 
     #[test]
+    fn cold_precipitation_accumulates_and_melt_rejoins_the_water_cycle() {
+        use crate::world::{Processes, index};
+
+        let i = index(5, 20);
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                snowpack: true,
+                ..Processes::default()
+            },
+        );
+        let mut controlled = world.state().clone();
+        let cold_vapor = 0.006;
+        controlled.initial.depth += cold_vapor - controlled.water[i][AIR].depth;
+        controlled.water[i][AIR].depth = cold_vapor;
+        let heat = controlled.heat.as_mut().unwrap();
+        heat.columns[i].air_k = 257.0;
+        heat.columns[i].soil.temperatures_k = [257.0; 4];
+        heat.initial_j_m2 = heat.inventory(&controlled.water);
+
+        let mut original = World::from_state(controlled);
+        original.step();
+        assert!(original.snow().unwrap().depth(i) > 0.0);
+        let bytes = encode(original.state());
+        let mut restarted = decode(&bytes).unwrap();
+        assert_eq!(encode(restarted.state()), bytes);
+        for _ in 0..23 {
+            original.step();
+            restarted.step();
+        }
+        assert_eq!(encode(original.state()), encode(restarted.state()));
+
+        let cold = decode(&bytes).unwrap();
+        let mut warmed = cold.state().clone();
+        let before = cold.heat_inventory().unwrap();
+        warmed.heat.as_mut().unwrap().columns[i].soil.temperatures_k[0] = 283.0;
+        let mut warmed = World::from_state(warmed);
+        let added_heat = warmed.heat_inventory().unwrap() - before;
+        let mut heated = warmed.state().clone();
+        heated.heat.as_mut().unwrap().external_j_m2 += added_heat;
+        warmed = World::from_state(heated);
+        let budget = warmed.measure_day().unwrap();
+        assert!(budget[i].snowmelt_m > 0.0);
+        assert!(
+            budget
+                .iter()
+                .all(|cell| cell.snow_balance_error_m().abs() < 1e-12)
+        );
+        assert!(
+            budget
+                .iter()
+                .flat_map(|cell| cell.balance_error())
+                .all(|error| error.depth.abs() < 1e-11 && error.salt.abs() < 1e-8)
+        );
+        assert!(decode(&encode(warmed.state())).is_ok());
+    }
+
+    #[test]
     fn seasonal_watershed_replays_with_all_optional_processes() {
         let processes = crate::world::Processes {
             seeded_terrain: true,
@@ -1948,6 +2046,8 @@ mod tests {
             regional_air: true,
             regional_air_humidity_percent: Some(85),
             ice: true,
+            snowpack: true,
+            background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
             weather: true,

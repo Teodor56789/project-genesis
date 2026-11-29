@@ -158,6 +158,7 @@ pub fn build(world: &World, cutaway: bool) -> SceneMeshes {
             (level, tint)
         });
         let cover = canopy.map(|field| field.cells()[cell].cover() as f32);
+        let snow_cover = world.snow().map_or(0.0, |snow| snow.cover(cell)) as f32;
         let ground_head = tile.ground_head(stores[GROUND].depth);
         let moisture = (1.0 - (tile.bed - ground_head) / 7.0).clamp(0.0, 1.0) as f32;
         let cave_floor = tile.cave_floor.filter(|_| cutaway).map(elevation);
@@ -210,7 +211,8 @@ pub fn build(world: &World, cutaway: bool) -> SceneMeshes {
                     cover,
                     moisture,
                     slope,
-                );
+                )
+                .mix(&color(0.89, 0.93, 0.97), snow_cover);
                 land.shaded_face(&facet, normal, tint);
                 visible_surface.polygon(cell, &facet);
                 if let Some((level, water_tint)) = water_render {

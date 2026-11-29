@@ -504,7 +504,7 @@ mod tests {
     fn a_warm_patch_shares_sensible_heat_without_creating_energy() {
         let world = crate::world::World::new(42, false);
         let mut water = world.water().to_vec();
-        let mut heat = Heat::found(world.terrain(), &water, false, false);
+        let mut heat = Heat::found(world.terrain(), &water, false, false, 0);
         for (cell, column) in heat.columns.iter_mut().enumerate() {
             column.air_k = if coarse(cell) == 0 {
                 302.0
@@ -535,7 +535,7 @@ mod tests {
     fn wind_transports_each_dry_gas_without_changing_its_inventory() {
         let world = crate::world::World::new(42, false);
         let mut water = world.water().to_vec();
-        let mut heat = Heat::found(world.terrain(), &water, false, false);
+        let mut heat = Heat::found(world.terrain(), &water, false, false, 0);
         let mut atmosphere = Atmosphere::found(&water, gravity(), FoundingAir::default());
         for cell in &mut atmosphere.cells {
             cell.air = [0.0; 3];

@@ -15,6 +15,7 @@ use crate::lava::{LavaField, Parcel};
 use crate::magma::Eruption;
 use crate::offshore::Offshore;
 use crate::slope::{self, Landslides, Movement};
+use crate::snow::Snow;
 use crate::volcanism::Volcanism;
 
 pub const WIDTH: usize = 64;
@@ -132,6 +133,10 @@ pub struct CellBudget {
     pub transpiration_depth: f64,
     pub offshore_exchange: Water,
     pub frozen_surface_m: f64,
+    pub snow_initial_m: f64,
+    pub snow_final_m: f64,
+    pub snowfall_m: f64,
+    pub snowmelt_m: f64,
     pub upper_initial_m: f64,
     pub upper_final_m: f64,
     pub upper_exchange_m: f64,
@@ -163,6 +168,7 @@ impl CellBudget {
         expected[SURFACE].nutrient += self.biological_nutrient;
         expected[SURFACE].add(self.offshore_exchange);
         expected[SURFACE].depth -= self.frozen_surface_m;
+        expected[SURFACE].depth += self.snowmelt_m - self.snowfall_m;
         expected[GROUND].add(self.infiltration);
         expected[GROUND].remove(self.seepage);
         expected[GROUND].add(self.canopy_ground_exchange);
@@ -185,6 +191,10 @@ impl CellBudget {
             - (self.upper_initial_m + self.upper_exchange_m + self.upper_routed_m
                 - self.upper_vapor_to_liquid_m
                 + self.regional_vapor_m)
+    }
+
+    pub fn snow_balance_error_m(&self) -> f64 {
+        self.snow_final_m - (self.snow_initial_m + self.snowfall_m - self.snowmelt_m)
     }
 
     pub fn cloud_balance_error_m(&self) -> f64 {
@@ -516,6 +526,7 @@ pub struct State {
     pub(crate) heat: Option<Heat>,
     pub(crate) air_motion: Option<AirMotion>,
     pub(crate) ice: Option<Ice>,
+    pub(crate) snow: Option<Snow>,
     pub(crate) greenhouse: bool,
     pub(crate) weather: bool,
     pub(crate) thermal_condensation: bool,
@@ -566,6 +577,9 @@ pub struct Processes {
     pub regional_air: bool,
     pub regional_air_humidity_percent: Option<u8>,
     pub ice: bool,
+    pub snowpack: bool,
+    /// Shift the founding temperature and deep thermal boundary by up to 40 K.
+    pub background_temperature_offset_k: i8,
     pub greenhouse: bool,
     pub weather: bool,
     pub thermal_condensation: bool,
@@ -883,7 +897,8 @@ impl World {
         let air_gas_transport = processes.air_gas_transport || air_circulation;
         let air_heat_transport = processes.air_heat_transport || air_gas_transport;
         let air_momentum = processes.air_momentum || air_heat_transport;
-        let thermal_condensation = processes.thermal_condensation || upper_air;
+        let thermal_condensation =
+            processes.thermal_condensation || processes.snowpack || upper_air;
         let terrain_seed = (processes.seeded_terrain
             || processes.tributary_terrain
             || processes.estuary_terrain
@@ -953,6 +968,7 @@ impl World {
                 air
             }),
             ice: processes.ice.then(Ice::found),
+            snow: processes.snowpack.then(Snow::found),
             greenhouse: processes.greenhouse,
             weather: processes.weather && !air_momentum,
             thermal_condensation,
@@ -1090,6 +1106,7 @@ impl World {
             }
         }
         if processes.thermal
+            || processes.background_temperature_offset_k != 0
             || air_momentum
             || processes.ice
             || processes.greenhouse
@@ -1101,6 +1118,7 @@ impl World {
                 &state.water,
                 upper_air,
                 rain_recycling,
+                processes.background_temperature_offset_k,
             );
             if warm_clouds {
                 heat.enable_clouds(&state.water);
@@ -1399,6 +1417,10 @@ impl World {
         self.state.ice.as_ref()
     }
 
+    pub fn snow(&self) -> Option<&Snow> {
+        self.state.snow.as_ref()
+    }
+
     pub fn has_greenhouse(&self) -> bool {
         self.state.greenhouse
     }
@@ -1425,7 +1447,11 @@ impl World {
 
     pub fn heat_inventory(&self) -> Option<f64> {
         let sensible = self.heat()?.inventory(self.water());
-        Some(sensible + self.ice().map_or(0.0, Ice::latent_adjustment_j_m2))
+        Some(
+            sensible
+                + self.ice().map_or(0.0, Ice::latent_adjustment_j_m2)
+                + self.snow().map_or(0.0, Snow::latent_adjustment_j_m2),
+        )
     }
 
     pub fn gas_inventory(&self) -> Option<crate::atmosphere::Gases> {
@@ -1460,6 +1486,11 @@ impl World {
                 ..CellBudget::default()
             })
             .collect();
+        if let Some(snow) = self.snow() {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                cell.snow_initial_m = snow.depth(i);
+            }
+        }
         if let Some(upper) = self.heat().and_then(Heat::upper_vapor_m) {
             for (cell, &depth) in cells.iter_mut().zip(upper) {
                 cell.upper_initial_m = depth;
@@ -1475,6 +1506,11 @@ impl World {
         }
         for (cell, &water) in cells.iter_mut().zip(&self.state.water) {
             cell.final_water = water;
+        }
+        if let Some(snow) = self.snow() {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                cell.snow_final_m = snow.depth(i);
+            }
         }
         if let Some(upper) = self.heat().and_then(Heat::upper_vapor_m) {
             for (cell, &depth) in cells.iter_mut().zip(upper) {
@@ -1509,6 +1545,7 @@ impl World {
                     &mut self.state.water,
                     scratch,
                     circulation,
+                    self.state.snow.as_mut(),
                     budget,
                 );
                 self.state.flux[Flux::Rain as usize].depth += rain;
@@ -1525,6 +1562,7 @@ impl World {
         }
         self.route::<RECORD>(budget);
         self.exchange_offshore::<RECORD>(budget);
+        self.advance_snow::<RECORD>(budget);
         self.advance_ice::<RECORD>(budget);
         if let Some((model, scratch)) = self
             .state
@@ -1547,6 +1585,25 @@ impl World {
             self.advance_canopy::<RECORD>(budget);
         }
         self.advance_lava();
+    }
+
+    fn advance_snow<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+        let Some((snow, heat)) = self.state.snow.as_mut().zip(self.state.heat.as_mut()) else {
+            return;
+        };
+        for (i, (water, column)) in self
+            .state
+            .water
+            .iter_mut()
+            .zip(&mut heat.columns)
+            .enumerate()
+        {
+            let amount = snow.melt(i, column);
+            water[SURFACE].depth += amount;
+            if RECORD {
+                budget[i].snowmelt_m += amount;
+            }
+        }
     }
 
     fn advance_ice<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
@@ -1899,6 +1956,7 @@ impl World {
                 }
             }
             if let Some(heat) = &mut self.state.heat {
+                let snow_cover = self.state.snow.as_ref().map_or(0.0, |snow| snow.cover(i));
                 let extra_longwave_w_m2 = self
                     .state
                     .atmosphere
@@ -1916,6 +1974,7 @@ impl World {
                         condensed_m: condensation,
                         condensation_heats_air: self.state.thermal_condensation,
                         ice_cover,
+                        snow_cover,
                         extra_longwave_w_m2,
                     },
                 );
@@ -1923,6 +1982,13 @@ impl World {
                     budget[i].cloud_reflected_shortwave_j_m2 += radiation.reflected_shortwave_j_m2;
                     budget[i].cloud_net_longwave_j_m2 += radiation.cloud_longwave_j_m2;
                     budget[i].sky_net_longwave_j_m2 += radiation.sky_longwave_j_m2;
+                }
+                if let Some(snow) = &mut self.state.snow {
+                    let amount = snow.deposit(i, condensation, &mut heat.columns[i].air_k);
+                    layers[SURFACE].depth -= amount;
+                    if RECORD {
+                        budget[i].snowfall_m += amount;
+                    }
                 }
             }
 
@@ -2511,6 +2577,9 @@ fn total_inventory(state: &State) -> Water {
     }
     if let Some(ice) = &state.ice {
         total.depth += ice.inventory();
+    }
+    if let Some(snow) = &state.snow {
+        total.depth += snow.inventory();
     }
     if let Some(upper) = state.heat.as_ref().and_then(Heat::upper_vapor_m) {
         total.depth += upper.iter().sum::<f64>();

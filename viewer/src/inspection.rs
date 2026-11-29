@@ -170,6 +170,12 @@ pub fn update(
             ice * 1_000.0
         ));
     }
+    if let Some(snow) = world.snow() {
+        text.0.push_str(&format!(
+            "\nSnow        {:.1} mm water equiv.",
+            snow.depth(cell) * 1_000.0
+        ));
+    }
     if let Some(vegetation) = world.vegetation() {
         text.0.push_str(&format!(
             "\nCanopy      {:.0}%",

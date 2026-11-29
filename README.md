@@ -162,6 +162,8 @@ Use **--channel-width-m N** with `new` or `bench` to change the upstream inset w
 
 In a seed-73 test year, the shared mode kept a qualifying freshwater connection to the lake at 99 daily samples compared with 96 under the earlier inset setting. The outlet first sampled dry on day 140 in both runs.
 
+In a follow-up with shared flow and the same founding water and salt, the 5 m, 10 m, and 25 m widths kept a qualifying path at 108, 99, and 84 daily samples respectively. The outlet first sampled dry on day 141 in the 5 m case and day 140 in the other cases. A wider or narrower channel changes the runoff response while groundwater supply still controls the end of the dry-down.
+
 ### Optional evolving terrain
 
 Found a world with **--geomorphology** to enable erosion, suspended sediment transport and deposition. Water shear and local sediment availability control erosion. Settling raises the bed, which changes the hydraulic head and future runoff. The default model uses one sediment class over fixed rock.
@@ -398,6 +400,20 @@ Snowfall, snowpack, winter storms, avalanches, and snowmelt flooding are future 
 
 At the winter solstice sample, 120 cells had at least 1 mm water equivalent of ice. The thickest deposit was 1.29 cm water equivalent. Total ice fell from about 11,569 m³ water equivalent at that sample to 274 m³ by early spring. A checkpoint taken during winter reproduced the final state byte-for-byte.
 
+### Experimental ground snowpack
+
+Use **--snowpack** to enable temperature-driven condensation and a separate ground snow store. The lower-air temperature partitions precipitation arriving at each cell, and the model transfers the latent heat of freezing into the air. Cover reflects more sunlight. Available sensible heat in the top soil layer limits melt, and meltwater enters surface storage for runoff and infiltration. Combine with **--seasons** for changing daylight or **--ice** for surface-water freezing.
+
+**--climate-offset-k N** shifts the founding air, soil and deep thermal boundary by an integer from −40 to +40 K. It is a control for cold and warm comparison runs. The checkpoint stores the resulting temperatures and thermal boundary.
+
+```powershell
+& $engine new runs\snow-study.genesis --snowpack --seasons --ice --finite-rain-evaporation --climate-offset-k -20 --no-life --seed 42 --ticks 27840
+& $engine inspect runs\snow-study.genesis --map snow
+& $engine inspect runs\snow-study.genesis --budget | Set-Content runs\snow-budget.csv
+```
+
+The snow map and per-cell CSV report water equivalent. The daily budget reports initial and final snow storage, snowfall, meltwater, and the snow balance. Use **--water-series** to follow those quantities for the whole test map or a selected rectangle. The `rain_m3` column counts all precipitation reaching the ground, including the portion routed into snow. This experiment uses a single ground store and lower-air temperature for phase partition. In-cloud ice, snow insulation, wind redistribution, compaction, and avalanches remain on the roadmap.
+
 ### Optional CO₂ heat feedback
 
 Use **--greenhouse** to enable atmospheric inventories and the heat model, with local CO₂ changing longwave exchange. The prototype applies an Earth-like logarithmic perturbation around 500 ppm and caps the formula at 100 and 3,000 ppm. Local CO₂ changes from water exchange, plants, or volcanoes then affect surface temperature and evaporation. The adjustment represents part of the radiative boundary. Water vapor, clouds, aerosols, and the planetary radiation spectrum need further models. [Myhre and colleagues on CO₂ radiative forcing](https://agupubs.onlinelibrary.wiley.com/doi/abs/10.1029/98GL01908)
@@ -576,7 +592,7 @@ The CSV lists one row per overlapping basin pair, plus rows for depressions that
 
 Between days 125 and 400 of the seed-42 regional-air run, the main lake's surface water fell from 3.76 million to 1.87 million m³. Both snapshots reported the same 0.92 km² basin footprint and the spill point at cell (30, 20).
 
-The salt, cave, and life maps show surface salinity, cave fill and pressurization, and the population by inherited salinity preference. Use **--map terrain** for elevation change since founding and **--map plants**, **--map heat**, or **--map ice** for their corresponding fields. The per-cell CSV supplies the numeric values. The **--budget** CSV advances a private copy of the snapshot for one day and reports local water and salt transfers and balance errors. The **--events** CSV replays the same interval and records births, deaths and parent-to-child trait changes.
+The salt, cave, and life maps show surface salinity, cave fill and pressurization, and the population by inherited salinity preference. Use **--map terrain** for elevation change since founding and **--map plants**, **--map heat**, **--map ice**, or **--map snow** for their corresponding fields. The per-cell CSV supplies the numeric values. The **--budget** CSV advances a private copy of the snapshot for one day and reports local water and salt transfers and balance errors. The **--events** CSV replays the same interval and records births, deaths and parent-to-child trait changes.
 
 Export an interactive map of a saved tick with `& $engine inspect $world --html runs/watershed.html`, then open the HTML file in a browser. Point at a cell or use the arrow keys to see its elevation, water depth, salinity, cave water, and resident's inherited salinity preference where applicable. The report is self-contained, reads only the saved checkpoint, and requires a new output file.
 

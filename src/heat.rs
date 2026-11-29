@@ -1,6 +1,7 @@
 //! Surface, soil and lower-air enthalpy at the watershed scale.
 
 use crate::air_motion::AirMotion;
+use crate::snow::Snow;
 use crate::soil_heat::{Boundary, LONGWAVE_EMISSIVITY, STEFAN_BOLTZMANN, Soil};
 use crate::world::{AIR, CELLS, CellBudget, HEIGHT, MINUTES_PER_TICK, SURFACE, Tile, WIDTH, Water};
 
@@ -31,6 +32,7 @@ pub(crate) struct SurfaceForcing {
     pub condensed_m: f64,
     pub condensation_heats_air: bool,
     pub ice_cover: f64,
+    pub snow_cover: f64,
     pub extra_longwave_w_m2: f64,
 }
 
@@ -147,12 +149,14 @@ impl Heat {
         water: &[[Water; 4]],
         upper_air: bool,
         rain_recycling: bool,
+        background_offset_k: i8,
     ) -> Self {
         let columns = terrain
             .iter()
             .zip(water)
             .map(|(&tile, reservoirs)| {
-                let deep_k = 290.8 - 0.0065 * tile.founding_bed.max(0.0);
+                let deep_k = 290.8 - 0.0065 * tile.founding_bed.max(0.0)
+                    + f64::from(background_offset_k.clamp(-40, 40));
                 let wetness = 0.15 + 0.80 * (reservoirs[0].depth / 0.06).min(1.0);
                 let surface_water_capacity =
                     (reservoirs[0].depth * WATER_CAPACITY).min(MAX_SURFACE_WATER_CAPACITY);
@@ -321,6 +325,7 @@ impl Heat {
         let air = column.air_k;
         let ground_albedo = 0.26 - 0.16 * (forcing.surface_depth_m / 0.08).clamp(0.0, 1.0);
         let albedo = ground_albedo + (0.62 - ground_albedo) * forcing.ice_cover;
+        let albedo = albedo + (0.78 - albedo) * forcing.snow_cover;
         let boundary = Boundary {
             air_k: air,
             deep_ground_k: column.deep_k,
@@ -394,6 +399,7 @@ impl Heat {
         water: &mut [[Water; 4]],
         before: &mut [f64; CELLS],
         circulation: Option<&AirMotion>,
+        mut snow: Option<&mut Snow>,
         budget: &mut [CellBudget],
     ) -> f64 {
         let Some(upper) = &mut self.upper_vapor_m else {
@@ -472,13 +478,17 @@ impl Heat {
                 0.0
             };
             let ground_rain = falling - evaporated;
-            stores[SURFACE].depth += ground_rain;
+            let snowfall = snow.as_deref_mut().map_or(0.0, |pack| {
+                pack.deposit(i, ground_rain, &mut self.columns[i].air_k)
+            });
+            stores[SURFACE].depth += ground_rain - snowfall;
             rain += ground_rain;
             if RECORD {
                 budget[i].upper_rain_m += falling;
                 budget[i].upper_vapor_to_liquid_m += phase;
                 budget[i].upper_rain_evaporated_m += evaporated;
                 budget[i].rain.depth += ground_rain;
+                budget[i].snowfall_m += snowfall;
             }
         }
         self.external_j_m2 -= upper_condensation * LATENT_J_PER_M3;
@@ -655,7 +665,7 @@ mod tests {
     #[test]
     fn cloud_shade_reduces_surface_heating_and_reconciles_incoming_sunlight() {
         let world = crate::world::World::new(42, false);
-        let mut clear = Heat::found(world.terrain(), world.water(), true, true);
+        let mut clear = Heat::found(world.terrain(), world.water(), true, true, 0);
         clear.enable_clouds(world.water());
         let mut shaded = clear.clone();
         shaded.cloud_shading = true;
@@ -670,6 +680,7 @@ mod tests {
             condensed_m: 0.0,
             condensation_heats_air: true,
             ice_cover: 0.0,
+            snow_cover: 0.0,
             extra_longwave_w_m2: 0.0,
         };
         assert_eq!(

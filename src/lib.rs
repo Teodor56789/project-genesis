@@ -17,6 +17,7 @@ pub mod lava;
 pub mod magma;
 pub mod offshore;
 pub mod slope;
+pub mod snow;
 pub mod soil_heat;
 pub mod solar;
 pub mod volcanism;
