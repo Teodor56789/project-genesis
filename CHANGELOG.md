@@ -8,6 +8,8 @@
 - Experimental `--shared-channel-flow` limits combined supply and receiving capacity at inland inset branches and confluences. Checkpoints created with this mode require an updated reader.
 - Experimental `--channel-width-m` varies upstream inset width for controlled comparisons of storage and flow. Nonstandard widths persist across save and resume.
 - Experimental `--snowpack` stores cold precipitation as snow water equivalent, reflects more sunlight, and supplies meltwater. Inspect the pack from the terminal or the native viewer.
+- Experimental `--paired-reproduction` models local partner encounters, two-parent inheritance, and an inherited reproductive drive. The inspector exposes both parent IDs.
+- The life inspector can replay multiple days of birth and death events and sample cumulative population and trait history.
 
 ## 1.0.0
 

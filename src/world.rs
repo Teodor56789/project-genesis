@@ -40,6 +40,7 @@ const CHANNEL_BANKFULL_M: f64 = 0.5;
 const ROUTE_DONOR_SHARE: f64 = 0.14;
 pub const NUTRIENT_CAPACITY: f64 = 0.00012;
 const BIRTH_NUTRIENT: f64 = 0.00010;
+const PAIR_PARENT_ENERGY_COST: f64 = 0.625;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InsetChannelWidth(u8);
@@ -348,12 +349,14 @@ pub struct Genome {
     pub salt_optimum: f64,
     pub affinity: f64,
     pub motility: f64,
+    pub pair_drive: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Organism {
     pub id: u64,
     pub parent: u64,
+    pub other_parent: u64,
     pub generation: u64,
     pub cell: usize,
     pub energy: f64,
@@ -368,6 +371,7 @@ pub enum LifeEvent {
     Birth {
         child: Organism,
         parent_genome: Genome,
+        mutated: bool,
     },
     Death {
         organism: Organism,
@@ -527,6 +531,7 @@ pub struct State {
     pub(crate) air_motion: Option<AirMotion>,
     pub(crate) ice: Option<Ice>,
     pub(crate) snow: Option<Snow>,
+    pub(crate) paired_reproduction: bool,
     pub(crate) greenhouse: bool,
     pub(crate) weather: bool,
     pub(crate) thermal_condensation: bool,
@@ -578,6 +583,7 @@ pub struct Processes {
     pub regional_air_humidity_percent: Option<u8>,
     pub ice: bool,
     pub snowpack: bool,
+    pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
     pub background_temperature_offset_k: i8,
     pub greenhouse: bool,
@@ -969,6 +975,7 @@ impl World {
             }),
             ice: processes.ice.then(Ice::found),
             snow: processes.snowpack.then(Snow::found),
+            paired_reproduction: processes.paired_reproduction,
             greenhouse: processes.greenhouse,
             weather: processes.weather && !air_momentum,
             thermal_condensation,
@@ -1037,6 +1044,8 @@ impl World {
             ]);
         }
         if life {
+            // The optional trait must not shift the founding draws shared by both modes.
+            let mut pair_rng = seed ^ 0x91d4_ba6c_57e2_304f;
             for x in [5, 9, 14, 20, 23, 25, 27, 30, 36, 43, 50, 53, 56, 59] {
                 let cell = index(
                     x,
@@ -1047,6 +1056,7 @@ impl World {
                 state.population.push(Organism {
                     id: state.next_id,
                     parent: 0,
+                    other_parent: 0,
                     generation: 0,
                     cell,
                     age: 0,
@@ -1060,6 +1070,11 @@ impl World {
                         },
                         affinity: 0.85 + random(&mut state.rng) * 0.25,
                         motility: 0.35 + random(&mut state.rng) * 0.30,
+                        pair_drive: if processes.paired_reproduction {
+                            0.45 + random(&mut pair_rng) * 0.50
+                        } else {
+                            0.0
+                        },
                     },
                 });
                 state.next_id += 1;
@@ -1419,6 +1434,10 @@ impl World {
 
     pub fn snow(&self) -> Option<&Snow> {
         self.state.snow.as_ref()
+    }
+
+    pub fn has_paired_reproduction(&self) -> bool {
+        self.state.paired_reproduction
     }
 
     pub fn has_greenhouse(&self) -> bool {
@@ -2449,31 +2468,16 @@ impl World {
                 continue;
             }
 
-            if organism.energy >= 2.5
+            if !self.state.paired_reproduction
+                && organism.energy >= 2.5
                 && (!nutrient_cycle || organism.nutrient >= BIRTH_NUTRIENT)
                 && let Some(cell) = self.neighbors[organism.cell][direction]
                 && !self.occupied[cell]
                 && self.terrain[cell].surface_depth(self.state.water[cell][SURFACE].depth) >= WET
             {
-                let mut offspring_genome = genome;
-                if random(&mut self.state.rng) < 0.24 {
-                    let shift = random(&mut self.state.rng) - 0.5;
-                    match (random(&mut self.state.rng) * 3.0) as usize {
-                        0 => {
-                            offspring_genome.salt_optimum =
-                                (genome.salt_optimum + 4.0 * shift).clamp(0.0, 55.0)
-                        }
-                        1 => {
-                            offspring_genome.affinity =
-                                (genome.affinity + 0.30 * shift).clamp(0.25, 1.5)
-                        }
-                        _ => {
-                            offspring_genome.motility =
-                                (genome.motility + 0.20 * shift).clamp(0.0, 1.0)
-                        }
-                    }
-                    self.state.mutations += u64::from(offspring_genome != genome);
-                }
+                let offspring_genome = mutate_genome(genome, &mut self.state.rng, false);
+                let mutated = offspring_genome != genome;
+                self.state.mutations += u64::from(mutated);
                 organism.energy -= 1.25;
                 let inherited_nutrient = organism.nutrient * 0.5;
                 organism.nutrient -= inherited_nutrient;
@@ -2481,6 +2485,7 @@ impl World {
                 let child = Organism {
                     id: self.state.next_id,
                     parent: organism.id,
+                    other_parent: 0,
                     generation: organism.generation + 1,
                     cell,
                     energy: 1.25,
@@ -2493,6 +2498,7 @@ impl World {
                     events.push(LifeEvent::Birth {
                         child,
                         parent_genome: genome,
+                        mutated,
                     });
                 }
                 self.state.next_id += 1;
@@ -2508,6 +2514,131 @@ impl World {
         self.state
             .population
             .truncate(survivors + total - original_population);
+        if self.state.paired_reproduction {
+            self.pair_births::<OBSERVE>(nutrient_cycle, events);
+        }
+    }
+
+    fn pair_births<const OBSERVE: bool>(&mut self, nutrients: bool, events: &mut Vec<LifeEvent>) {
+        let mut residents = [None; CELLS];
+        for (index, organism) in self.state.population.iter().enumerate() {
+            residents[organism.cell] = Some(index);
+        }
+        for first in 0..self.state.population.len() {
+            let primary = self.state.population[first];
+            if residents[primary.cell].is_none() {
+                continue;
+            }
+            let readiness = self.pair_readiness(primary, nutrients);
+            if readiness == 0.0 {
+                continue;
+            }
+            let direction = (random(&mut self.state.rng) * 4.0) as usize;
+            let Some(second) =
+                self.neighbors[primary.cell][direction].and_then(|cell| residents[cell])
+            else {
+                continue;
+            };
+            let secondary = self.state.population[second];
+            if (primary.genome.salt_optimum - secondary.genome.salt_optimum).abs() > 8.0 {
+                continue;
+            }
+            let willing = readiness * self.pair_readiness(secondary, nutrients);
+            if willing == 0.0 || random(&mut self.state.rng) >= 0.16 * willing {
+                continue;
+            }
+            let direction = (random(&mut self.state.rng) * 4.0) as usize;
+            let Some(cell) = self.neighbors[primary.cell][direction] else {
+                continue;
+            };
+            if self.occupied[cell] {
+                continue;
+            }
+            let inherited = combine_genomes(primary.genome, secondary.genome, &mut self.state.rng);
+            let genome = mutate_genome(inherited, &mut self.state.rng, true);
+            if habitat(self.state.water[cell][SURFACE], self.terrain[cell], genome) < 0.30 {
+                continue;
+            }
+            let mut inherited_nutrient = 0.0;
+            for parent in [first, second] {
+                let organism = &mut self.state.population[parent];
+                organism.energy -= PAIR_PARENT_ENERGY_COST;
+                let contribution = organism.nutrient * 0.25;
+                organism.nutrient -= contribution;
+                inherited_nutrient += contribution;
+                residents[organism.cell] = None;
+            }
+            let child = Organism {
+                id: self.state.next_id,
+                parent: primary.id,
+                other_parent: secondary.id,
+                generation: primary.generation.max(secondary.generation) + 1,
+                cell,
+                energy: 2.0 * PAIR_PARENT_ENERGY_COST,
+                nutrient: inherited_nutrient,
+                age: 0,
+                genome,
+            };
+            self.occupied[cell] = true;
+            self.state.population.push(child);
+            self.state.next_id += 1;
+            self.state.births += 1;
+            let mutated = genome != inherited;
+            self.state.mutations += u64::from(mutated);
+            if OBSERVE {
+                events.push(LifeEvent::Birth {
+                    child,
+                    parent_genome: primary.genome,
+                    mutated,
+                });
+            }
+        }
+    }
+
+    fn pair_readiness(&self, organism: Organism, nutrients: bool) -> f64 {
+        if organism.age < TICKS_PER_DAY / 2
+            || organism.energy < 1.75
+            || (nutrients && organism.nutrient < BIRTH_NUTRIENT)
+        {
+            return 0.0;
+        }
+        let habitat = habitat(
+            self.state.water[organism.cell][SURFACE],
+            self.terrain[organism.cell],
+            organism.genome,
+        );
+        if habitat < 0.30 {
+            0.0
+        } else {
+            habitat * organism.genome.pair_drive
+        }
+    }
+}
+
+fn mutate_genome(mut genome: Genome, rng: &mut u64, paired: bool) -> Genome {
+    if random(rng) < 0.24 {
+        let shift = random(rng) - 0.5;
+        let traits = if paired { 4.0 } else { 3.0 };
+        match (random(rng) * traits) as usize {
+            0 => genome.salt_optimum = (genome.salt_optimum + 4.0 * shift).clamp(0.0, 55.0),
+            1 => genome.affinity = (genome.affinity + 0.30 * shift).clamp(0.25, 1.5),
+            2 => genome.motility = (genome.motility + 0.20 * shift).clamp(0.0, 1.0),
+            _ => genome.pair_drive = (genome.pair_drive + 0.20 * shift).clamp(0.0, 1.0),
+        }
+    }
+    genome
+}
+
+fn combine_genomes(primary: Genome, secondary: Genome, rng: &mut u64) -> Genome {
+    let mut blend = |left, right| {
+        let share = 0.20 + 0.60 * random(rng);
+        left + (right - left) * share
+    };
+    Genome {
+        salt_optimum: blend(primary.salt_optimum, secondary.salt_optimum),
+        affinity: blend(primary.affinity, secondary.affinity),
+        motility: blend(primary.motility, secondary.motility),
+        pair_drive: blend(primary.pair_drive, secondary.pair_drive),
     }
 }
 
@@ -2596,6 +2727,89 @@ fn total_inventory(state: &State) -> Water {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_birth_requires_two_ready_adults_and_preserves_contributions() {
+        let mut world = World::with_processes(
+            42,
+            true,
+            Processes {
+                paired_reproduction: true,
+                nutrients: true,
+                ..Processes::default()
+            },
+        );
+        let control = World::with_nutrient_cycle(42, true);
+        for (paired, reference) in world.population().iter().zip(control.population()) {
+            assert_eq!(paired.cell, reference.cell);
+            assert_eq!(
+                Genome {
+                    pair_drive: 0.0,
+                    ..paired.genome
+                },
+                reference.genome
+            );
+        }
+        assert_eq!(world.state.rng, control.state.rng);
+        world.state.population.truncate(2);
+        world.occupied.fill(false);
+        for (offset, parent) in world.state.population.iter_mut().enumerate() {
+            parent.cell = index(23 + offset, 20);
+            parent.age = if offset == 0 { TICKS_PER_DAY } else { 0 };
+            parent.energy = 3.0;
+            parent.nutrient = 0.00011;
+            parent.genome.pair_drive = 1.0;
+            parent.genome.affinity = if offset == 0 { 0.5 } else { 1.1 };
+            world.occupied[parent.cell] = true;
+        }
+        let mut events = Vec::new();
+        for _ in 0..96 {
+            world.pair_births::<true>(true, &mut events);
+        }
+        assert!(events.is_empty());
+
+        world.state.population[1].age = TICKS_PER_DAY;
+        world.state.population[1].genome.salt_optimum = 11.0;
+        for _ in 0..96 {
+            world.pair_births::<true>(true, &mut events);
+        }
+        assert!(events.is_empty());
+
+        world.state.population[1].genome.salt_optimum = 0.5;
+        for _ in 0..1024 {
+            world.pair_births::<true>(true, &mut events);
+            if !events.is_empty() {
+                break;
+            }
+        }
+        let [LifeEvent::Birth { child, .. }] = events.as_slice() else {
+            panic!("expected one paired birth");
+        };
+        let mut parents = [child.parent, child.other_parent];
+        parents.sort_unstable();
+        assert_eq!(parents, [1, 2]);
+        assert!(child.genome.affinity > 0.5 && child.genome.affinity < 1.1);
+        assert!(
+            (world
+                .population()
+                .iter()
+                .map(|organism| organism.energy)
+                .sum::<f64>()
+                - 6.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (world
+                .population()
+                .iter()
+                .map(|organism| organism.nutrient)
+                .sum::<f64>()
+                - 0.00022)
+                .abs()
+                < 1e-12
+        );
+    }
 
     #[test]
     fn inset_channels_change_depth_and_flow_at_the_same_founding_inventory() {
@@ -4041,9 +4255,11 @@ mod tests {
                     LifeEvent::Birth {
                         child,
                         parent_genome,
+                        mutated,
                     } => {
                         births += 1;
-                        mutations += u64::from(child.genome != *parent_genome);
+                        assert_eq!(*mutated, child.genome != *parent_genome);
+                        mutations += u64::from(*mutated);
                         assert!(child.parent > 0 && child.age == 0);
                     }
                     LifeEvent::Death { organism } => {

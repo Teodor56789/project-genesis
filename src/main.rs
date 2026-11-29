@@ -24,6 +24,8 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine inspect <checkpoint> [--map [water|salt|cave|life|terrain|plants|heat|ice|snow] | --csv | --budget | --cell-series TICKS STEP X Y [X Y ...] | --flow-series DAYS east|south CUT FIRST LAST | --events | --basins | --basin-changes <later-checkpoint> | --html <new-file>]
   genesis-engine inspect <checkpoint> --water-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --wet-path-series TICKS STEP START_X START_Y END_X END_Y
+  genesis-engine inspect <checkpoint> --life-series TICKS STEP
+  genesis-engine inspect <checkpoint> --events [DAYS]
   genesis-engine inspect <checkpoint> --fresh-route START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --bank-series DAYS
   genesis-engine watch <checkpoint> [water|salt|cave|life|terrain|plants|heat|ice|snow]
@@ -64,6 +66,7 @@ Run options
   --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
   --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
+  --paired-reproduction  Require compatible local partners for offspring (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
   --founding-air-pressure-pa N   Initial dry pressure with --atmosphere, default 100000
   --founding-o2-ppm N            Initial oxygen by mole, default 210000
@@ -345,6 +348,10 @@ impl Options {
             }
             if name == "--snowpack" && mode != "resume" {
                 options.processes.snowpack = true;
+                continue;
+            }
+            if name == "--paired-reproduction" && mode != "resume" {
+                options.processes.paired_reproduction = true;
                 continue;
             }
             if name == "--greenhouse" && mode != "resume" {

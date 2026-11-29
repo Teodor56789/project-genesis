@@ -57,6 +57,20 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
             &checkpoint::load(Path::new(&later))?,
         );
     }
+    if format == Some("--events") {
+        let days = match args.next() {
+            None => 1,
+            Some(arg) => arg
+                .to_str()
+                .and_then(|text| text.parse::<u64>().ok())
+                .filter(|days| *days > 0)
+                .ok_or_else(|| usage("--events needs a positive number of days"))?,
+        };
+        if args.next().is_some() {
+            return Err(usage("--events accepts at most one day count"));
+        }
+        return events_csv(checkpoint::load(path)?, days);
+    }
     if let Some(format @ "--fresh-route") = format {
         let start = read_station(args.next(), args.next(), format)?;
         let end = read_station(args.next(), args.next(), format)?;
@@ -65,7 +79,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         }
         return fresh_route_csv(&checkpoint::load(path)?, start, end);
     }
-    if let Some(format @ ("--cell-series" | "--wet-path-series")) = format {
+    if let Some(format @ ("--cell-series" | "--wet-path-series" | "--life-series")) = format {
         let positive = |arg: Option<OsString>| {
             arg.and_then(|value| value.to_str()?.parse::<u64>().ok())
                 .filter(|&value| value > 0)
@@ -74,6 +88,12 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
             .ok_or_else(|| usage(&format!("{format} needs positive TICKS")))?;
         let stride =
             positive(args.next()).ok_or_else(|| usage(&format!("{format} needs positive STEP")))?;
+        if format == "--life-series" {
+            if args.next().is_some() {
+                return Err(usage("--life-series expects TICKS and STEP only"));
+            }
+            return life_series_csv(checkpoint::load(path)?, ticks, stride);
+        }
         let mut stations = Vec::new();
         while let Some(x) = args.next() {
             stations.push(read_station(Some(x), args.next(), format)?);
@@ -123,11 +143,11 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         };
     }
     let layer = match format {
-        None | Some("--csv" | "--budget" | "--events" | "--basins") => None,
+        None | Some("--csv" | "--budget" | "--basins") => None,
         Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
         _ => {
             return Err(usage(
-                "inspect accepts --map, --csv, --budget, --cell-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
             ));
         }
     };
@@ -139,7 +159,6 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
     match format {
         Some("--csv") => return csv(&world),
         Some("--budget") => return budget_csv(world),
-        Some("--events") => return events_csv(world),
         Some("--basins") => return basins_csv(&world),
         _ => (),
     }
@@ -410,6 +429,9 @@ pub fn describe(world: &World) {
     }
     if world.has_shared_channel_flow() {
         println!("Inset channel branches and confluences share flow limits.");
+    }
+    if world.has_paired_reproduction() {
+        println!("Reproduction requires two compatible nearby adults.");
     }
     println!(
         "Day {} | light {:.3} | population {} | births {} | deaths {} | mutated offspring {} | highest living generation {}",
@@ -869,6 +891,10 @@ fn csv(world: &World) -> io::Result<()> {
             ",surface_water_equivalent_m,surface_wetted_fraction,inset_channel"
         )?;
     }
+    let paired = world.has_paired_reproduction();
+    if paired {
+        write!(out, ",other_parent,pair_drive")?;
+    }
     writeln!(out)?;
     let mut by_cell = [None; WIDTH * HEIGHT];
     for organism in world.population() {
@@ -1087,6 +1113,17 @@ fn csv(world: &World) -> io::Result<()> {
                 tile.inset_channel
             )?;
         }
+        if paired {
+            if let Some(organism) = by_cell[i] {
+                write!(
+                    out,
+                    ",{},{:.9}",
+                    organism.other_parent, organism.genome.pair_drive
+                )?;
+            } else {
+                write!(out, ",,")?;
+            }
+        }
         writeln!(out)?;
     }
     out.flush()
@@ -1109,6 +1146,53 @@ struct RegionalWaterBudget {
     snowfall: f64,
     snowmelt: f64,
     max_snow_error: f64,
+}
+
+fn life_series_csv(world: World, ticks: u64, stride: u64) -> io::Result<()> {
+    let header = "tick,living,births,deaths,mutations,living_two_parent,max_generation,mean_age_ticks,mean_energy,mean_salt_optimum,mean_affinity,mean_motility,mean_pair_drive";
+    sample_ticks(world, ticks, stride, header, |out, world| {
+        let population = world.population();
+        let paired_living = population
+            .iter()
+            .filter(|organism| organism.other_parent > 0)
+            .count();
+        write!(
+            out,
+            "{},{},{},{},{},{paired_living}",
+            world.tick(),
+            population.len(),
+            world.births(),
+            world.deaths(),
+            world.mutations(),
+        )?;
+        if population.is_empty() {
+            return writeln!(out, ",,,,,,,");
+        }
+        let mut generation = 0;
+        let mut totals = [0.0; 6];
+        for organism in population {
+            generation = generation.max(organism.generation);
+            for (total, value) in totals.iter_mut().zip([
+                organism.age as f64,
+                organism.energy,
+                organism.genome.salt_optimum,
+                organism.genome.affinity,
+                organism.genome.motility,
+                organism.genome.pair_drive,
+            ]) {
+                *total += value;
+            }
+        }
+        write!(out, ",{generation}")?;
+        for total in &totals[..5] {
+            write!(out, ",{:.12e}", total / population.len() as f64)?;
+        }
+        if world.has_paired_reproduction() {
+            writeln!(out, ",{:.12e}", totals[5] / population.len() as f64)
+        } else {
+            writeln!(out, ",")
+        }
+    })
 }
 
 fn cell_series_csv(
@@ -1854,60 +1938,97 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     out.flush()
 }
 
-fn events_csv(mut world: World) -> io::Result<()> {
+fn events_csv(mut world: World, days: u64) -> io::Result<()> {
+    let ticks = days
+        .checked_mul(TICKS_PER_DAY)
+        .ok_or_else(|| usage("event replay would exceed the maximum tick"))?;
     world
         .tick()
-        .checked_add(TICKS_PER_DAY)
+        .checked_add(ticks)
         .ok_or_else(|| usage("event replay would exceed the maximum tick"))?;
     let area = CELL_METRES.powi(2);
     let mut out = BufWriter::new(io::stdout().lock());
-    writeln!(
+    let paired = world.has_paired_reproduction();
+    write!(
         out,
         "tick,event,id,parent,generation,x,y,age_ticks,energy,nutrient_kg,salt_optimum,affinity,motility,parent_salt_optimum,parent_affinity,parent_motility,mutated"
     )?;
+    if paired {
+        write!(out, ",other_parent,pair_drive")?;
+    }
+    writeln!(out)?;
     let mut events = Vec::new();
-    for _ in 0..TICKS_PER_DAY {
-        world.step_observing_life(&mut events);
-        for event in &events {
-            let (kind, organism, parent) = match *event {
-                LifeEvent::Birth {
-                    child,
-                    parent_genome,
-                } => ("birth", child, Some(parent_genome)),
-                LifeEvent::Death { organism } => ("death", organism, None),
-            };
-            let genome = organism.genome;
-            write!(
-                out,
-                "{},{kind},{},{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
-                world.tick(),
-                organism.id,
-                organism.parent,
-                organism.generation,
-                organism.cell % WIDTH,
-                organism.cell / WIDTH,
-                organism.age,
-                organism.energy,
-                organism.nutrient * area,
-                genome.salt_optimum,
-                genome.affinity,
-                genome.motility,
-            )?;
-            if let Some(parent) = parent {
-                writeln!(
-                    out,
-                    ",{:.12e},{:.12e},{:.12e},{}",
-                    parent.salt_optimum,
-                    parent.affinity,
-                    parent.motility,
-                    parent != genome
-                )?;
-            } else {
-                writeln!(out, ",,,,")?;
-            }
+    let mut background = cfg!(windows)
+        .then(|| host::Background::start(DEFAULT_BUSY_CPU_PERCENT))
+        .transpose()?;
+    for _ in 0..days {
+        if host::stop_requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "event replay interrupted",
+            ));
+        }
+        for _ in 0..TICKS_PER_DAY {
+            world.step_observing_life(&mut events);
+            write_life_events(&mut out, &world, &events, area, paired)?;
+        }
+        out.flush()?;
+        if let Some(background) = &mut background {
+            let sample = background.sample()?;
+            background.pace(sample);
         }
     }
-    out.flush()
+    Ok(())
+}
+
+fn write_life_events(
+    out: &mut impl Write,
+    world: &World,
+    events: &[LifeEvent],
+    area: f64,
+    paired: bool,
+) -> io::Result<()> {
+    for event in events {
+        let (kind, organism, parent) = match *event {
+            LifeEvent::Birth {
+                child,
+                parent_genome,
+                mutated,
+            } => ("birth", child, Some((parent_genome, mutated))),
+            LifeEvent::Death { organism } => ("death", organism, None),
+        };
+        let genome = organism.genome;
+        write!(
+            out,
+            "{},{kind},{},{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+            world.tick(),
+            organism.id,
+            organism.parent,
+            organism.generation,
+            organism.cell % WIDTH,
+            organism.cell / WIDTH,
+            organism.age,
+            organism.energy,
+            organism.nutrient * area,
+            genome.salt_optimum,
+            genome.affinity,
+            genome.motility,
+        )?;
+        if let Some((parent, mutated)) = parent {
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e},{}",
+                parent.salt_optimum, parent.affinity, parent.motility, mutated
+            )?;
+        } else {
+            write!(out, ",,,,")?;
+        }
+        if paired {
+            write!(out, ",{},{:.12e}", organism.other_parent, genome.pair_drive)?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn basins_csv(world: &World) -> io::Result<()> {

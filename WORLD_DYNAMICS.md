@@ -115,6 +115,8 @@ In a 125-day run with local plant dispersal, 40 previously bare river cells gain
 
 ### 5. Artificial life and evolution
 
+- [x] Add an optional two-parent population with local encounters, inherited reproductive drive, trait blending and mutation. Observe parentage, births, deaths and trait history in reproducible comparisons.
+
 Today the test population has inherited scalar traits, mutation, energy costs, reproduction and salinity stress. The optional nutrient cycle tracks material through intake, tissue and death. Aggregate plants and aquatic organisms are separate prototype models.
 
 - [ ] Build a common abstract organism model with local contact, injury and repair, energy and resource uptake, metabolism, waste, movement and reproduction. Give organisms heritable environmental tolerances and genetic and developmental variation under shared rules.

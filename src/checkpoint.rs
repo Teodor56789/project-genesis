@@ -60,6 +60,7 @@ const INSET_CHANNELS_FLAG: u64 = 1 << 24;
 const SHARED_CHANNEL_FLOW_FLAG: u64 = 1 << 25;
 const CHANNEL_WIDTH_FLAG: u64 = 1 << 26;
 const SNOWPACK_FLAG: u64 = 1 << 27;
+const PAIRED_REPRODUCTION_FLAG: u64 = 1 << 28;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -273,6 +274,7 @@ fn encode(state: &State) -> Vec<u8> {
         || graded_sediment
         || plant_dispersal
         || state.inset_channels
+        || state.paired_reproduction
     {
         let finite_rain = state
             .heat
@@ -386,6 +388,11 @@ fn encode(state: &State) -> Vec<u8> {
                     SNOWPACK_FLAG
                 } else {
                     0
+                }
+                | if state.paired_reproduction {
+                    PAIRED_REPRODUCTION_FLAG
+                } else {
+                    0
                 },
         );
         if custom_width {
@@ -483,6 +490,10 @@ fn encode(state: &State) -> Vec<u8> {
             organism.genome.motility,
         ] {
             put_integer(&mut bytes, value.to_bits());
+        }
+        if state.paired_reproduction {
+            put_integer(&mut bytes, organism.other_parent);
+            put_integer(&mut bytes, organism.genome.pair_drive.to_bits());
         }
     }
     if let Some(geo) = &state.geomorphology {
@@ -794,6 +805,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let shared_channel_flow = flags & SHARED_CHANNEL_FLOW_FLAG != 0;
     let custom_channel_width = flags & CHANNEL_WIDTH_FLAG != 0;
     let snowpack = flags & SNOWPACK_FLAG != 0;
+    let paired_reproduction = flags & PAIRED_REPRODUCTION_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -819,7 +831,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | INSET_CHANNELS_FLAG
         | SHARED_CHANNEL_FLOW_FLAG
         | CHANNEL_WIDTH_FLAG
-        | SNOWPACK_FLAG;
+        | SNOWPACK_FLAG
+        | PAIRED_REPRODUCTION_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -867,7 +880,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || seeded_aquifer
                 || graded_sediment
                 || plant_dispersal
-                || inset_channels)))
+                || inset_channels
+                || paired_reproduction)))
         || ((shared_channel_flow || custom_channel_width) && !inset_channels)
         || (snowpack && !thermal_condensation)
         || (graded_sediment && !geology)
@@ -970,14 +984,26 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         } else {
             0.0
         };
-        let genome = Genome {
+        let mut genome = Genome {
             salt_optimum: finite_nonnegative(&mut input)?,
             affinity: finite_nonnegative(&mut input)?,
             motility: finite_nonnegative(&mut input)?,
+            pair_drive: 0.0,
+        };
+        let other_parent = if paired_reproduction {
+            let other = integer(&mut input)?;
+            genome.pair_drive = finite_nonnegative(&mut input)?;
+            other
+        } else {
+            0
         };
         if id <= previous_id
             || id >= next_id
             || parent >= id
+            || other_parent >= id
+            || (paired_reproduction
+                && ((other_parent == 0) != (parent == 0)
+                    || (other_parent != 0 && other_parent == parent)))
             || generation > tick
             || age > tick
             || (parent == 0) != (generation == 0)
@@ -987,6 +1013,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             || !(0.25..=1.5).contains(&genome.affinity)
             || genome.salt_optimum > 55.0
             || genome.motility > 1.0
+            || genome.pair_drive > 1.0
             || occupied[location as usize]
         {
             return Err(invalid("invalid organism"));
@@ -996,6 +1023,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         population.push(Organism {
             id,
             parent,
+            other_parent,
             generation,
             cell: location as usize,
             age,
@@ -1489,6 +1517,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         air_motion,
         ice,
         snow,
+        paired_reproduction,
         greenhouse,
         weather,
         thermal_condensation,
@@ -1949,6 +1978,55 @@ mod tests {
     }
 
     #[test]
+    fn paired_offspring_keep_parentage_and_replay_without_other_modes() {
+        use crate::world::{Processes, TICKS_PER_DAY, index};
+
+        let initial = World::with_processes(
+            42,
+            true,
+            Processes {
+                paired_reproduction: true,
+                ..Processes::default()
+            },
+        );
+        let mut state = initial.state().clone();
+        state.tick = TICKS_PER_DAY / 2;
+        for (i, parent) in state.population.iter_mut().take(2).enumerate() {
+            parent.cell = index(21 + i, 20);
+            parent.age = TICKS_PER_DAY / 2;
+            parent.energy = 3.5;
+            parent.genome.motility = 0.0;
+            parent.genome.pair_drive = 1.0;
+        }
+        let mut world = World::from_state(state);
+        for _ in 0..192 {
+            world.step();
+            if world
+                .population()
+                .iter()
+                .any(|organism| organism.other_parent > 0)
+            {
+                break;
+            }
+        }
+        assert!(
+            world
+                .population()
+                .iter()
+                .any(|organism| organism.other_parent > 0)
+        );
+        let bytes = encode(world.state());
+        let mut resumed = decode(&bytes).unwrap();
+        assert!(resumed.has_paired_reproduction());
+        assert_eq!(encode(resumed.state()), bytes);
+        for _ in 0..96 {
+            world.step();
+            resumed.step();
+        }
+        assert_eq!(encode(resumed.state()), encode(world.state()));
+    }
+
+    #[test]
     fn cold_precipitation_accumulates_and_melt_rejoins_the_water_cycle() {
         use crate::world::{Processes, index};
 
@@ -2047,6 +2125,7 @@ mod tests {
             regional_air_humidity_percent: Some(85),
             ice: true,
             snowpack: true,
+            paired_reproduction: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,

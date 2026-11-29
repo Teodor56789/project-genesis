@@ -163,6 +163,23 @@ pub fn update(
             area
         ));
     }
+    if world.has_paired_reproduction()
+        && let Some(organism) = world
+            .population()
+            .iter()
+            .find(|organism| organism.cell == cell)
+    {
+        text.0.push_str(&format!(
+            "\nLife        #{} | generation {}\nPairing trait {:.2}",
+            organism.id, organism.generation, organism.genome.pair_drive
+        ));
+        if organism.other_parent != 0 {
+            text.0.push_str(&format!(
+                "\nParents     #{} and #{}",
+                organism.parent, organism.other_parent
+            ));
+        }
+    }
     let ice = world.ice().map_or(0.0, |ice| ice.depth(cell));
     if ice > 0.0 {
         text.0.push_str(&format!(
@@ -256,9 +273,10 @@ mod tests {
         use genesis_engine::world::{InsetChannelWidth, Processes, World, index};
         app.world_mut().resource_mut::<Snapshot>().world = World::with_processes(
             42,
-            false,
+            true,
             Processes {
                 channel_width: InsetChannelWidth::new(25),
+                paired_reproduction: true,
                 ..Processes::default()
             },
         );
@@ -270,6 +288,13 @@ mod tests {
                 .unwrap()
                 .0
                 .contains("25 m wide | 100% wetted area")
+        );
+        assert!(
+            app.world()
+                .get::<Text>(panel)
+                .unwrap()
+                .0
+                .contains("Life        #1 | generation 0")
         );
 
         app.world_mut().resource_mut::<Selection>().0 = None;

@@ -268,6 +268,20 @@ Create a separate world with **--nutrients** to try dissolved uptake, tissue sto
 The checkpoint records which model it uses. Existing watershed saves and newly founded worlds without the flag use the reference model. Nutrient-enabled inspection reports the watershed-wide nutrient inventory and adds dissolved nutrient columns to the per-cell budget. Its biological exchange column reports mineralization minus uptake at the surface.
 
 
+### Experimental partner-based reproduction
+
+The reference population divides asexually. Use **--paired-reproduction** when starting a world to require two distinct adult neighbors with compatible salinity preferences. A birth also needs suitable habitat and enough energy from both parents. With **--nutrients**, both parents contribute tissue nutrients. The probability of an attempt depends on each parent's inherited reproductive drive and local habitat, and a suitable empty cell must be available.
+
+Children inherit a blend of four traits from both parents. A separate mutation step can change one trait. The per-cell CSV and birth-event CSV report the second parent's ID and the child's reproductive drive. The mutation count excludes changes caused by blending parental traits.
+
+```powershell
+& $engine new runs\paired-life.genesis --paired-reproduction --seed 42 --ticks 12000
+& $engine inspect runs\paired-life.genesis --life-series 960 96 | Set-Content runs\paired-life-series.csv
+& $engine inspect runs\paired-life.genesis --events 10 | Set-Content runs\paired-life-events.csv
+```
+
+Founding settings are stored in the checkpoint. Maturity, compatibility, and energy thresholds are provisional. This experiment gives us a way to measure reproduction, inheritance, and extinction before adding mate-seeking behavior, more elaborate genetics, and different reproductive strategies.
+
 ### Optional changing atmosphere
 
 Found a world with **--atmosphere** to track nitrogen, oxygen, carbon dioxide and water vapor. Dry gas species mix between neighboring columns. Their dissolved forms travel with liquid water. Air–water exchange responds to local partial pressure and dissolved concentration, and can absorb or release each dry gas. The founding pressure and mix are configurable, and the checkpoint stores the evolving inventories.
@@ -592,7 +606,7 @@ The CSV lists one row per overlapping basin pair, plus rows for depressions that
 
 Between days 125 and 400 of the seed-42 regional-air run, the main lake's surface water fell from 3.76 million to 1.87 million m³. Both snapshots reported the same 0.92 km² basin footprint and the spill point at cell (30, 20).
 
-The salt, cave, and life maps show surface salinity, cave fill and pressurization, and the population by inherited salinity preference. Use **--map terrain** for elevation change since founding and **--map plants**, **--map heat**, **--map ice**, or **--map snow** for their corresponding fields. The per-cell CSV supplies the numeric values. The **--budget** CSV advances a private copy of the snapshot for one day and reports local water and salt transfers and balance errors. The **--events** CSV replays the same interval and records births, deaths and parent-to-child trait changes.
+The salt, cave, and life maps show surface salinity, cave fill and pressurization, and the population by inherited salinity preference. Use **--map terrain** for elevation change since founding and **--map plants**, **--map heat**, **--map ice**, or **--map snow** for their corresponding fields. The per-cell CSV supplies the numeric values. The **--budget** CSV advances a private copy of the snapshot for one day and reports local water and salt transfers and balance errors. **--events [DAYS]** replays births, deaths, and parental traits over an interval that defaults to one day. **--life-series TICKS STEP** samples cumulative counts, living two-parent offspring, the leading generation, and trait averages. Both commands leave the source checkpoint intact.
 
 Export an interactive map of a saved tick with `& $engine inspect $world --html runs/watershed.html`, then open the HTML file in a browser. Point at a cell or use the arrow keys to see its elevation, water depth, salinity, cave water, and resident's inherited salinity preference where applicable. The report is self-contained, reads only the saved checkpoint, and requires a new output file.
 
