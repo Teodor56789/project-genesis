@@ -8,7 +8,13 @@ The engine source is available under the [MIT License](LICENSE).
 
 See [engine goals and remaining work](WORLD_DYNAMICS.md#engine-goals-and-remaining-work) for the watershed audit and full game roadmap.
 
-The [changelog](CHANGELOG.md) describes the headless 1.0.0 release.
+## Start here
+
+- **Run the engine on Windows x64.** Get the portable ZIP from [GitHub Releases](https://github.com/Teodor56789/project-genesis/releases) and follow the [Windows quick start](WINDOWS_QUICKSTART.md) to run the demo, inspect its river and lake, and resume a saved world.
+- **Build from source.** The [Windows build and demo](#try-the-watershed-on-windows) uses Rust and a linker. The headless engine has no external Rust dependencies.
+- **Explore the 3D prototype.** The [native viewer](#native-viewer-prototype) builds separately from source and follows saved worlds.
+
+The [changelog](CHANGELOG.md) records the release scope and unreleased changes. The 1.0.0 download is the headless engine for Windows x64.
 
 ## Desktop game direction
 
