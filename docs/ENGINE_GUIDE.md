@@ -20,9 +20,10 @@ The renderer prototype is a separate native client built with Bevy and `wgpu`. T
 
 ### Native viewer prototype
 
-On Windows with Rust and a linker installed, build the viewer separately. The first build downloads the viewer dependencies. The headless engine still builds offline without them.
+On Windows with Rust and a linker installed, build the headless engine first so the viewer can create or resume a world. The first viewer build downloads its dependencies.
 
 ```powershell
+cargo build --release --locked --offline
 cargo build --manifest-path viewer/Cargo.toml --locked --jobs 3
 .\viewer\target\debug\genesis-viewer.exe
 .\viewer\target\debug\genesis-viewer.exe runs\first.genesis
