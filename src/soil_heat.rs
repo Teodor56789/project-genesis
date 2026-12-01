@@ -80,6 +80,11 @@ impl Soil {
         self.capacities_j_m2_k[0]
     }
 
+    /// Couple pore water to the first node below the radiating surface.
+    pub(crate) fn pore_heat_node(&mut self) -> (&mut f64, f64) {
+        (&mut self.temperatures_k[1], self.capacities_j_m2_k[1])
+    }
+
     pub fn step(&mut self, boundary: Boundary, seconds: f64) -> Option<Transfers> {
         self.step_with_snow(boundary, seconds, None)
     }

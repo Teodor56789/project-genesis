@@ -71,6 +71,7 @@ Run options
   --falling-snow        Form, melt and sublimate snow before it reaches the ground (new/bench)
   --finite-snow-flight  Limit snow exchange rates and let solid snow fall across ticks (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
+  --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
@@ -370,6 +371,10 @@ impl Options {
             }
             if name == "--soil-recharge" && mode != "resume" {
                 options.processes.soil_recharge = true;
+                continue;
+            }
+            if name == "--frozen-soil" && mode != "resume" {
+                options.processes.frozen_soil = true;
                 continue;
             }
             if name == "--paired-reproduction" && mode != "resume" {

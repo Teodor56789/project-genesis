@@ -66,6 +66,7 @@ const SOIL_RECHARGE_FLAG: u64 = 1 << 29;
 const SNOW_INSULATION_FLAG: u64 = 1 << 30;
 const FALLING_SNOW_FLAG: u64 = 1 << 31;
 const FINITE_SNOW_FLIGHT_FLAG: u64 = 1 << 32;
+const FROZEN_SOIL_FLAG: u64 = 1 << 33;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -424,6 +425,11 @@ fn encode(state: &State) -> Vec<u8> {
                     FINITE_SNOW_FLIGHT_FLAG
                 } else {
                     0
+                }
+                | if state.soil_water.as_ref().is_some_and(|soil| soil.frozen) {
+                    FROZEN_SOIL_FLAG
+                } else {
+                    0
                 },
         );
         if custom_width {
@@ -673,6 +679,9 @@ fn encode(state: &State) -> Vec<u8> {
             if state.karst.is_some() {
                 put_gases(&mut bytes, cell.minerals);
             }
+            if soil.frozen {
+                put_integer(&mut bytes, cell.ice_m.to_bits());
+            }
         }
     }
     if let Some(karst) = &state.karst {
@@ -857,6 +866,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let snow_insulation = flags & SNOW_INSULATION_FLAG != 0;
     let falling_snow = flags & FALLING_SNOW_FLAG != 0;
     let finite_snow_flight = flags & FINITE_SNOW_FLIGHT_FLAG != 0;
+    let frozen_soil = flags & FROZEN_SOIL_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -887,7 +897,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | SOIL_RECHARGE_FLAG
         | SNOW_INSULATION_FLAG
         | FALLING_SNOW_FLAG
-        | FINITE_SNOW_FLIGHT_FLAG;
+        | FINITE_SNOW_FLIGHT_FLAG
+        | FROZEN_SOIL_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -943,6 +954,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (snow_insulation && !snowpack)
         || (falling_snow && !(snowpack && warm_clouds))
         || (finite_snow_flight && !(falling_snow && finite_rain_evaporation))
+        || (frozen_soil && !(soil_recharge && thermal_enabled))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1448,14 +1460,6 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     } else {
         None
     };
-    if let Some(field) = &heat {
-        let energy = field.inventory(&reservoirs)
-            + ice.as_ref().map_or(0.0, Ice::latent_adjustment_j_m2)
-            + snow.as_ref().map_or(0.0, Snow::latent_adjustment_j_m2);
-        if (energy - field.initial_j_m2 - field.external_j_m2).abs() > 1e-8 * field.initial_j_m2 {
-            return Err(invalid("heat inventory does not balance"));
-        }
-    }
     let soil_water = if soil_recharge {
         let mut cells = Vec::with_capacity(CELLS);
         for _ in 0..CELLS {
@@ -1470,7 +1474,12 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             } else {
                 [0.0; 3]
             };
-            if !SoilCell::valid_water(parcel)
+            let ice_m = if frozen_soil {
+                finite_nonnegative(&mut input)?
+            } else {
+                0.0
+            };
+            if !SoilCell::valid_water(parcel, ice_m)
                 || (parcel.depth == 0.0 && (gases != [0.0; 3] || minerals != [0.0; 3]))
             {
                 return Err(invalid("invalid unsaturated soil inventory"));
@@ -1479,12 +1488,27 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 water: parcel,
                 gases,
                 minerals,
+                ice_m,
             });
         }
-        Some(SoilWater { cells })
+        Some(SoilWater {
+            cells,
+            frozen: frozen_soil,
+        })
     } else {
         None
     };
+    if let Some(field) = &heat {
+        let energy = field.inventory(&reservoirs)
+            + ice.as_ref().map_or(0.0, Ice::latent_adjustment_j_m2)
+            + snow.as_ref().map_or(0.0, Snow::latent_adjustment_j_m2)
+            + soil_water
+                .as_ref()
+                .map_or(0.0, SoilWater::latent_adjustment_j_m2);
+        if (energy - field.initial_j_m2 - field.external_j_m2).abs() > 1e-8 * field.initial_j_m2 {
+            return Err(invalid("heat inventory does not balance"));
+        }
+    }
     let soil_minerals = soil_water
         .as_ref()
         .map_or([0.0; 3], SoilWater::mineral_inventory);
@@ -1859,8 +1883,94 @@ mod tests {
         let encoded = encode(world.state());
         assert!(encoded.starts_with(EXTENDED_MAGIC));
         let restored = decode(&encoded).unwrap();
-        assert!(restored.soil_water().is_some());
+        assert!(!restored.soil_water().unwrap().frozen);
         assert_eq!(encoded, encode(restored.state()));
+    }
+
+    #[test]
+    fn frozen_soil_checkpoint_preserves_ice_and_brine_midway() {
+        use crate::world::{Processes, index};
+
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                frozen_soil: true,
+                nutrients: true,
+                background_temperature_offset_k: -28,
+                ..Processes::default()
+            },
+        );
+        let mut controlled = world.state().clone();
+        let cell = index(5, 5);
+        let liquid = Water {
+            depth: 0.02,
+            salt: 0.05,
+            nutrient: 0.003,
+        };
+        controlled.soil_water.as_mut().unwrap().cells[cell].water = liquid;
+        controlled.initial.add(liquid);
+        let mut continuous = World::from_state(controlled);
+        let opening_water = continuous.inventory();
+        for _ in 0..7 {
+            continuous.step();
+        }
+        let soil = continuous.soil_water().unwrap();
+        assert!(soil.cells[cell].ice_m > 0.0);
+        assert!(soil.water(cell).depth > 0.0);
+        assert!(soil.water(cell).salinity() > liquid.salinity());
+
+        let saved = encode(continuous.state());
+        let mut resumed = decode(&saved).unwrap();
+        assert!(resumed.soil_water().unwrap().frozen);
+        assert_eq!(resumed.soil_water().unwrap(), soil);
+        assert_eq!(encode(resumed.state()), saved);
+
+        let budget = resumed.measure_day().unwrap();
+        assert!(budget.iter().all(|cell| {
+            let error = cell.soil_balance_error();
+            error.depth.abs() < 1e-12
+                && error.salt.abs() < 1e-11
+                && error.nutrient.abs() < 1e-12
+                && cell.soil_ice_balance_error_m().abs() < 1e-12
+        }));
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        let final_checkpoint = encode(resumed.state());
+        assert_eq!(final_checkpoint, encode(continuous.state()));
+        assert!(decode(&final_checkpoint).is_ok());
+        let mut drift = resumed.inventory();
+        drift.remove(opening_water);
+        assert!(drift.depth.abs() < 1e-8 && drift.salt.abs() < 1e-8 && drift.nutrient.abs() < 1e-8);
+        let heat = resumed.heat().unwrap();
+        let energy_residual =
+            resumed.heat_inventory().unwrap() - heat.initial_j_m2 - heat.external_j_m2;
+        assert!(energy_residual.abs() < 1e-11 * heat.initial_j_m2);
+    }
+
+    #[test]
+    fn frozen_soil_checkpoint_rejects_invalid_ice_depth() {
+        let world = World::with_processes(
+            42,
+            false,
+            crate::world::Processes {
+                frozen_soil: true,
+                ..crate::world::Processes::default()
+            },
+        );
+        let mut malformed = world.state().clone();
+        for (invalid_depth, expected) in [
+            (-0.001, "checkpoint contains an invalid quantity"),
+            (f64::NAN, "checkpoint contains an invalid quantity"),
+            (0.08, "invalid unsaturated soil inventory"),
+        ] {
+            malformed.soil_water.as_mut().unwrap().cells[0].ice_m = invalid_depth;
+            let Err(error) = decode(&encode(&malformed)) else {
+                panic!("checkpoint accepted an invalid depth of pore ice");
+            };
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]
@@ -2264,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn snow_flight_flags_require_their_checkpoint_dependencies() {
+    fn phase_flags_require_their_checkpoint_dependencies() {
         use crate::world::Processes;
 
         for (processes, flag) in [
@@ -2298,6 +2408,20 @@ mod tests {
                 },
                 FINITE_SNOW_FLIGHT_FLAG,
             ),
+            (
+                Processes {
+                    soil_recharge: true,
+                    ..Processes::default()
+                },
+                FROZEN_SOIL_FLAG,
+            ),
+            (
+                Processes {
+                    thermal: true,
+                    ..Processes::default()
+                },
+                FROZEN_SOIL_FLAG,
+            ),
         ] {
             let world = World::with_processes(42, false, processes);
             let mut bytes = encode(world.state());
@@ -2309,7 +2433,7 @@ mod tests {
             let hash = checksum(&bytes[..checksum_start]);
             bytes[checksum_start..].copy_from_slice(&hash.to_le_bytes());
             let Err(error) = decode(&bytes) else {
-                panic!("snow flight requires the other supported processes");
+                panic!("phase model requires the other supported processes");
             };
             assert_eq!(error.to_string(), "unknown or truncated checkpoint header");
         }
@@ -2444,6 +2568,7 @@ mod tests {
             snowpack: true,
             paired_reproduction: true,
             soil_recharge: true,
+            frozen_soil: true,
             snow_insulation: true,
             falling_snow: true,
             finite_snow_flight: true,
@@ -2476,7 +2601,7 @@ mod tests {
         assert!(restarted.has_seasons());
         assert!(restarted.heat().unwrap().has_finite_rain_evaporation());
         assert!(restarted.landslides().is_some());
-        assert!(restarted.soil_water().is_some());
+        assert!(restarted.soil_water().unwrap().frozen);
         assert!(restarted.snow().unwrap().has_insulation());
         assert!(restarted.snow().unwrap().falling_snow);
         assert!(restarted.heat().unwrap().snow_in_transit_m().is_some());

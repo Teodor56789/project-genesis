@@ -761,6 +761,12 @@ pub fn describe(world: &World) {
             water.salt * area,
             water.nutrient * area,
         );
+        if soil.has_pore_ice() {
+            println!(
+                "Pore ice | stored {:.9} m³ water equivalent",
+                soil.ice_inventory() * area
+            );
+        }
     }
     if let Some((karst, [carbon, calcium, _])) = world.karst().zip(world.mineral_solute_inventory())
     {
@@ -936,6 +942,10 @@ fn csv(world: &World) -> io::Result<()> {
             out,
             ",soil_water_equivalent_m,soil_salt_kg_m2,soil_nutrient_kg_m2"
         )?;
+    }
+    let soil_ice = soil.is_some_and(|soil| soil.has_pore_ice());
+    if soil_ice {
+        write!(out, ",soil_ice_water_equivalent_m")?;
     }
     writeln!(out)?;
     let mut by_cell = [None; WIDTH * HEIGHT];
@@ -1173,6 +1183,9 @@ fn csv(world: &World) -> io::Result<()> {
                 ",{:.12e},{:.12e},{:.12e}",
                 water.depth, water.salt, water.nutrient
             )?;
+            if soil_ice {
+                write!(out, ",{:.12e}", soil.ice(i))?;
+            }
         }
         writeln!(out)?;
     }
@@ -1580,6 +1593,19 @@ const SOIL_BUDGET_TERMS: [BudgetTerm; 6] = [
     ("soil_balance_error", CellBudget::soil_balance_error),
 ];
 
+const SOIL_ICE_CSV_COLUMNS: &str =
+    ",soil_ice_initial_m3,soil_ice_final_m3,soil_freeze_m3,soil_thaw_m3,soil_ice_balance_error_m3";
+
+fn soil_ice_depths(cell: &CellBudget) -> [f64; 5] {
+    [
+        cell.soil_ice_initial_m,
+        cell.soil_ice_final_m,
+        cell.soil_freeze_m,
+        cell.soil_thaw_m,
+        cell.soil_ice_balance_error_m(),
+    ]
+}
+
 fn ground_series_csv(
     world: World,
     days: u64,
@@ -1610,6 +1636,10 @@ fn ground_series_csv(
     for (name, _) in &terms {
         header.push_str(&format!(",{name}_m3,{name}_salt_kg,{name}_nutrient_kg"));
     }
+    let tracks_soil_ice = world.soil_water().is_some_and(|soil| soil.has_pore_ice());
+    if tracks_soil_ice {
+        header.push_str(SOIL_ICE_CSV_COLUMNS);
+    }
     let tracks_snow = world.snow().is_some();
     let tracks_falling_snow = world.snow().is_some_and(|snow| snow.has_falling_snow());
     let tracks_snow_transit = world
@@ -1631,6 +1661,7 @@ fn ground_series_csv(
     replay_days(world, days, &header, |out, start, world, budget| {
         let mut totals = vec![Water::default(); terms.len()];
         let mut ground_head = 0.0;
+        let mut soil_ice_totals = [0.0; 5];
         let mut snow_totals = [0.0; 5];
         let mut falling_snow_totals = [0.0; 4];
         let mut snow_transit_totals = [0.0; 3];
@@ -1646,6 +1677,11 @@ fn ground_series_csv(
             for col in x.clone() {
                 let i = index(col, row);
                 let cell = &budget[i];
+                if tracks_soil_ice {
+                    for (total, amount) in soil_ice_totals.iter_mut().zip(soil_ice_depths(cell)) {
+                        *total += amount;
+                    }
+                }
                 ground_head += world.terrain()[i].ground_head(cell.final_water[GROUND].depth);
                 rain += cell.rain.depth;
                 cloud_rain += cell.upper_rain_m;
@@ -1709,6 +1745,11 @@ fn ground_series_csv(
                 total.salt * area,
                 total.nutrient * area,
             )?;
+        }
+        if tracks_soil_ice {
+            for amount in soil_ice_totals {
+                write!(out, ",{:.12e}", amount * area)?;
+            }
         }
         if tracks_snow {
             for amount in snow_totals {
@@ -1937,6 +1978,7 @@ fn budget_csv(mut world: World) -> io::Result<()> {
         .and_then(|heat| heat.snow_in_transit_m())
         .is_some();
     let soil = world.soil_water().is_some();
+    let soil_ice = world.soil_water().is_some_and(|soil| soil.has_pore_ice());
     let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
     let clouds = world.heat().and_then(|heat| heat.clouds()).is_some();
     let cloud_shading = world.heat().is_some_and(|heat| heat.has_cloud_shading());
@@ -1995,6 +2037,9 @@ fn budget_csv(mut world: World) -> io::Result<()> {
         for (name, _) in SOIL_BUDGET_TERMS {
             write!(out, ",{name}_m3,{name}_salt_kg,{name}_nutrient_kg")?;
         }
+    }
+    if soil_ice {
+        write!(out, "{SOIL_ICE_CSV_COLUMNS}")?;
     }
     if upper {
         write!(
@@ -2128,6 +2173,11 @@ fn budget_csv(mut world: World) -> io::Result<()> {
                     parcel.salt * area,
                     parcel.nutrient * area,
                 )?;
+            }
+        }
+        if soil_ice {
+            for amount in soil_ice_depths(cell) {
+                write!(out, ",{:.12e}", amount * area)?;
             }
         }
         if upper {

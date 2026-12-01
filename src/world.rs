@@ -124,6 +124,10 @@ pub struct CellBudget {
     pub soil_capture: Water,
     pub soil_recharge: Water,
     pub soil_overflow: Water,
+    pub soil_ice_initial_m: f64,
+    pub soil_ice_final_m: f64,
+    pub soil_freeze_m: f64,
+    pub soil_thaw_m: f64,
     pub seepage: Water,
     pub bank_seepage_in: Water,
     pub bank_seepage_out: Water,
@@ -181,7 +185,12 @@ impl CellBudget {
         balance.remove(self.soil_capture);
         balance.add(self.soil_recharge);
         balance.add(self.soil_overflow);
+        balance.depth += self.soil_freeze_m - self.soil_thaw_m;
         balance
+    }
+
+    pub fn soil_ice_balance_error_m(&self) -> f64 {
+        self.soil_ice_final_m - (self.soil_ice_initial_m + self.soil_freeze_m - self.soil_thaw_m)
     }
 
     /// Groundwater gained across adjacent aquifer faces, including solute mixing.
@@ -634,6 +643,7 @@ pub struct Processes {
     pub falling_snow: bool,
     pub finite_snow_flight: bool,
     pub soil_recharge: bool,
+    pub frozen_soil: bool,
     pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
     pub background_temperature_offset_k: i8,
@@ -1034,9 +1044,11 @@ impl World {
                 snow.falling_snow = falling_snow;
                 snow
             }),
-            soil_water: processes
-                .soil_recharge
-                .then(crate::soil_water::SoilWater::found),
+            soil_water: (processes.soil_recharge || processes.frozen_soil).then(|| {
+                let mut soil = crate::soil_water::SoilWater::found();
+                soil.frozen = processes.frozen_soil;
+                soil
+            }),
             paired_reproduction: processes.paired_reproduction,
             greenhouse: processes.greenhouse,
             weather: processes.weather && !air_momentum,
@@ -1183,6 +1195,7 @@ impl World {
             }
         }
         if processes.thermal
+            || processes.frozen_soil
             || processes.background_temperature_offset_k != 0
             || air_momentum
             || processes.ice
@@ -1544,7 +1557,10 @@ impl World {
         Some(
             sensible
                 + self.ice().map_or(0.0, Ice::latent_adjustment_j_m2)
-                + self.snow().map_or(0.0, Snow::latent_adjustment_j_m2),
+                + self.snow().map_or(0.0, Snow::latent_adjustment_j_m2)
+                + self
+                    .soil_water()
+                    .map_or(0.0, crate::soil_water::SoilWater::latent_adjustment_j_m2),
         )
     }
 
@@ -1602,6 +1618,7 @@ impl World {
         if let Some(soil) = self.soil_water() {
             for (i, cell) in cells.iter_mut().enumerate() {
                 cell.soil_initial = soil.water(i);
+                cell.soil_ice_initial_m = soil.ice(i);
             }
         }
         if let Some(snow) = self.snow() {
@@ -1633,6 +1650,7 @@ impl World {
         if let Some(soil) = self.soil_water() {
             for (i, cell) in cells.iter_mut().enumerate() {
                 cell.soil_final = soil.water(i);
+                cell.soil_ice_final_m = soil.ice(i);
             }
         }
         if let Some(snow) = self.snow() {
@@ -2132,6 +2150,15 @@ impl World {
             }
 
             if let Some(soil) = &mut self.state.soil_water {
+                if soil.frozen {
+                    let heat = self.state.heat.as_mut().expect("frozen soil requires heat");
+                    let (temperature, capacity) = heat.columns[i].soil.pore_heat_node();
+                    let frozen = soil.cells[i].adjust_phase(temperature, capacity);
+                    if RECORD {
+                        budget[i].soil_freeze_m += frozen.max(0.0);
+                        budget[i].soil_thaw_m += (-frozen).max(0.0);
+                    }
+                }
                 let gases = self
                     .state
                     .atmosphere
@@ -2150,9 +2177,16 @@ impl World {
             let ground_head = tile.ground_head(layers[GROUND].depth);
             let gradient = surface_head - ground_head;
             let exchange_area = tile.surface_footprint(layers[SURFACE].depth);
+            let pore_flow = self
+                .state
+                .soil_water
+                .as_ref()
+                .filter(|soil| soil.frozen)
+                .map_or(1.0, |soil| soil.cells[i].hydraulic_fraction());
             if gradient >= 0.0 {
                 let depth = (tile.permeability * gradient * exchange_area)
-                    .min(layers[SURFACE].depth * 0.20);
+                    .min(layers[SURFACE].depth * 0.20)
+                    * pore_flow;
                 if let Some(soil) = &mut self.state.soil_water {
                     let capacity = crate::soil_water::SoilCell::capacity(*tile, layers[GROUND]);
                     if capacity > 0.0 {
@@ -2200,7 +2234,8 @@ impl World {
                 }
             } else {
                 let depth = (-tile.permeability * gradient * exchange_area)
-                    .min(layers[GROUND].depth * 0.20);
+                    .min(layers[GROUND].depth * 0.20)
+                    * pore_flow;
                 let parcel = transfer_vertical(
                     layers,
                     GROUND,
@@ -2881,6 +2916,9 @@ fn total_inventory(state: &State) -> Water {
     }
     if let Some(soil) = &state.soil_water {
         total.add(soil.inventory());
+        if soil.has_pore_ice() {
+            total.depth += soil.ice_inventory();
+        }
     }
     if let Some(upper) = state.heat.as_ref().and_then(Heat::upper_vapor_m) {
         total.depth += upper.iter().sum::<f64>();
@@ -3775,6 +3813,45 @@ mod tests {
                 .iter()
                 .any(|link| matches!(link.flux, Flux::Spring))
         );
+    }
+
+    #[test]
+    fn pore_ice_slows_vertical_flow_even_with_a_saturated_aquifer() {
+        let run = |ice_m, head_above_bed| {
+            let mut world = World::with_processes(
+                42,
+                false,
+                Processes {
+                    frozen_soil: true,
+                    background_temperature_offset_k: -28,
+                    ..Processes::default()
+                },
+            );
+            let site = index(5, 5);
+            let tile = world.terrain[site];
+            world.state.water[site][SURFACE].depth = 0.02;
+            world.state.water[site][GROUND].depth =
+                tile.storage_for_ground_head(tile.bed + head_above_bed);
+            world.state.soil_water.as_mut().unwrap().cells[site].ice_m = ice_m;
+            let mut budgets = vec![CellBudget::default(); CELLS];
+            world.climate_and_infiltration::<true>(0.0, &mut budgets);
+            assert_eq!(budgets[site].soil_capture.depth, 0.0);
+            assert_eq!(world.soil_water().unwrap().ice(site), ice_m);
+            (
+                budgets[site].infiltration.depth,
+                budgets[site].seepage.depth,
+            )
+        };
+
+        let (open_infiltration, _) = run(0.0, 0.001);
+        let (frozen_infiltration, _) = run(0.036, 0.001);
+        assert!(open_infiltration > 0.0);
+        assert!((frozen_infiltration / open_infiltration - 0.125).abs() < 1e-12);
+
+        let (_, open_seepage) = run(0.0, 1.0);
+        let (_, frozen_seepage) = run(0.036, 1.0);
+        assert!(open_seepage > 0.0);
+        assert!((frozen_seepage / open_seepage - 0.125).abs() < 1e-12);
     }
 
     #[test]

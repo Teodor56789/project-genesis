@@ -200,6 +200,12 @@ pub fn update(
             water.depth * 1_000.0,
             water.salinity()
         ));
+        if soil.has_pore_ice() {
+            text.0.push_str(&format!(
+                "\nPore ice    {:.1} mm water equiv.",
+                soil.ice(cell) * 1_000.0
+            ));
+        }
     }
     if let Some(vegetation) = world.vegetation() {
         text.0.push_str(&format!(
