@@ -1380,6 +1380,15 @@ impl World {
             &self.state.flux[..SIMPLE_FLUX_COUNT]
         }
     }
+
+    /// Cumulative transfers from the cave to the outlet and from the outlet to the cave.
+    pub fn spring_exchange_totals(&self) -> (Water, Water) {
+        (
+            self.state.flux[Flux::Spring as usize],
+            self.state.flux[Flux::SpringBackflow as usize],
+        )
+    }
+
     pub fn initial_inventory(&self) -> Water {
         self.state.initial
     }
@@ -3602,6 +3611,41 @@ mod tests {
                 .iter()
                 .any(|link| matches!(link.flux, Flux::Spring))
         );
+    }
+
+    #[test]
+    fn spring_totals_keep_discharge_and_backflow_separate() {
+        let mut world = World::with_nutrient_cycle(0, false);
+        world.links.retain(|link| matches!(link.flux, Flux::Spring));
+        let cave = world.links[0].a.0;
+        let cave_water = Water {
+            depth: 0.8,
+            salt: 0.4,
+            nutrient: 0.2,
+        };
+        let river_water = Water {
+            depth: 1.0,
+            salt: 0.1,
+            nutrient: 0.02,
+        };
+        world.state.water[cave][CAVE] = cave_water;
+        let cave_head = world.terrain[cave].cave_head(cave_water.depth).unwrap();
+        world.terrain[SPRING_OUTLET].bed = cave_head - 3.0;
+        world.state.water[SPRING_OUTLET][SURFACE] = river_water;
+        world.route::<false>(&mut []);
+
+        let (discharge, backflow) = world.spring_exchange_totals();
+        assert!(discharge.depth > 0.0);
+        assert_eq!(discharge, cave_water.parcel(discharge.depth));
+        assert_eq!(backflow, Water::default());
+
+        let river_donor = world.state.water[SPRING_OUTLET][SURFACE];
+        world.terrain[SPRING_OUTLET].bed = cave_head + 2.0;
+        world.route::<false>(&mut []);
+        let (later_discharge, backflow) = world.spring_exchange_totals();
+        assert_eq!(later_discharge, discharge);
+        assert!(backflow.depth > 0.0);
+        assert_eq!(backflow, river_donor.parcel(backflow.depth));
     }
 
     #[test]

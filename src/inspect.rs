@@ -79,7 +79,10 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         }
         return fresh_route_csv(&checkpoint::load(path)?, start, end);
     }
-    if let Some(format @ ("--cell-series" | "--wet-path-series" | "--life-series")) = format {
+    if let Some(
+        format @ ("--cell-series" | "--wet-path-series" | "--life-series" | "--spring-series"),
+    ) = format
+    {
         let positive = |arg: Option<OsString>| {
             arg.and_then(|value| value.to_str()?.parse::<u64>().ok())
                 .filter(|&value| value > 0)
@@ -88,11 +91,15 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
             .ok_or_else(|| usage(&format!("{format} needs positive TICKS")))?;
         let stride =
             positive(args.next()).ok_or_else(|| usage(&format!("{format} needs positive STEP")))?;
-        if format == "--life-series" {
+        if matches!(format, "--life-series" | "--spring-series") {
             if args.next().is_some() {
-                return Err(usage("--life-series expects TICKS and STEP only"));
+                return Err(usage(&format!("{format} expects TICKS and STEP only")));
             }
-            return life_series_csv(checkpoint::load(path)?, ticks, stride);
+            let world = checkpoint::load(path)?;
+            if format == "--spring-series" {
+                return spring_series_csv(world, ticks, stride);
+            }
+            return life_series_csv(world, ticks, stride);
         }
         let mut stations = Vec::new();
         while let Some(x) = args.next() {
@@ -147,7 +154,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
         _ => {
             return Err(usage(
-                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
             ));
         }
     };
@@ -1373,6 +1380,36 @@ fn fresh_route_csv(world: &World, start: (usize, usize), end: (usize, usize)) ->
         )?;
     }
     out.flush()
+}
+
+fn spring_series_csv(world: World, ticks: u64, stride: u64) -> io::Result<()> {
+    let header = "start_tick,end_tick,outlet_x,outlet_y,outlet_depth_m,outlet_salinity_kg_m3,discharge_m3,backflow_m3,discharge_salt_kg,backflow_salt_kg,discharge_nutrient_kg,backflow_nutrient_kg";
+    let area = CELL_METRES.powi(2);
+    let mut previous_tick = world.tick();
+    let (mut previous_discharge, mut previous_backflow) = world.spring_exchange_totals();
+    sample_ticks(world, ticks, stride, header, |out, world| {
+        let tick = world.tick();
+        let outlet = world.water()[SPRING_OUTLET][SURFACE];
+        let depth = world.terrain()[SPRING_OUTLET].surface_depth(outlet.depth);
+        let (discharge, backflow) = world.spring_exchange_totals();
+        writeln!(
+            out,
+            "{previous_tick},{tick},{},{},{depth:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+            SPRING_OUTLET % WIDTH,
+            SPRING_OUTLET / WIDTH,
+            outlet.salinity(),
+            (discharge.depth - previous_discharge.depth) * area,
+            (backflow.depth - previous_backflow.depth) * area,
+            (discharge.salt - previous_discharge.salt) * area,
+            (backflow.salt - previous_backflow.salt) * area,
+            (discharge.nutrient - previous_discharge.nutrient) * area,
+            (backflow.nutrient - previous_backflow.nutrient) * area,
+        )?;
+        previous_tick = tick;
+        previous_discharge = discharge;
+        previous_backflow = backflow;
+        Ok(())
+    })
 }
 
 fn sample_ticks(

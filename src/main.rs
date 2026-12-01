@@ -25,6 +25,7 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine inspect <checkpoint> --water-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --wet-path-series TICKS STEP START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --life-series TICKS STEP
+  genesis-engine inspect <checkpoint> --spring-series TICKS STEP
   genesis-engine inspect <checkpoint> --events [DAYS]
   genesis-engine inspect <checkpoint> --fresh-route START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --bank-series DAYS

@@ -605,6 +605,12 @@ Between days 125 and 400 of the seed-42 regional-air run, the main lake's surfac
 
 The salt, cave, and life maps show surface salinity, cave fill and pressurization, and the population by inherited salinity preference. Use **--map terrain** for elevation change since founding and **--map plants**, **--map heat**, **--map ice**, or **--map snow** for their corresponding fields. The per-cell CSV supplies the numeric values. The **--budget** CSV advances a private copy of the snapshot for one day and reports local water and salt transfers and balance errors. **--events [DAYS]** replays births, deaths, and parental traits over an interval that defaults to one day. **--life-series TICKS STEP** samples cumulative counts, living two-parent offspring, the leading generation, and trait averages. Both commands leave the source checkpoint intact.
 
+Use **--spring-series TICKS STEP** to replay the buried cave connection to the lower river. The CSV separates water discharged from the cave and water flowing back, with the salt and nutrients each direction carries. Each row shows the river outlet's depth and salinity at the end of the interval. The first row shows the starting state with zero interval transfers. The command leaves the source checkpoint intact.
+
+```powershell
+& $engine inspect $world --spring-series 960 96 | Set-Content runs\spring-series.csv
+```
+
 Export an interactive map of a saved tick with `& $engine inspect $world --html runs/watershed.html`, then open the HTML file in a browser. Point at a cell or use the arrow keys to see its elevation, water depth, salinity, cave water, and resident's inherited salinity preference where applicable. The report is self-contained, reads only the saved checkpoint, and requires a new output file.
 
 Run the Windows process-level verification after building the release.
