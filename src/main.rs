@@ -67,6 +67,7 @@ Run options
   --inset-channels       Use narrow upstream channel storage and flow (new/bench)
   --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
   --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
+  --snow-insulation     Slow heat exchange through ground snow cover (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
@@ -351,6 +352,10 @@ impl Options {
             }
             if name == "--snowpack" && mode != "resume" {
                 options.processes.snowpack = true;
+                continue;
+            }
+            if name == "--snow-insulation" && mode != "resume" {
+                options.processes.snow_insulation = true;
                 continue;
             }
             if name == "--soil-recharge" && mode != "resume" {

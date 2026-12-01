@@ -740,6 +740,9 @@ pub fn describe(world: &World) {
             snow.fallen_m * area,
             snow.melted_m * area
         );
+        if snow.has_insulation() {
+            println!("Snow cover insulates the soil below the surface.");
+        }
     }
     if let Some(soil) = world.soil_water() {
         let water = soil.inventory();
@@ -1598,12 +1601,19 @@ fn ground_series_csv(
     for (name, _) in &terms {
         header.push_str(&format!(",{name}_m3,{name}_salt_kg,{name}_nutrient_kg"));
     }
+    let tracks_snow = world.snow().is_some();
+    if tracks_snow {
+        header.push_str(",snow_initial_m3,snow_final_m3,snowfall_m3,snowmelt_m3,snow_balance_error_m3,final_mean_second_soil_layer_k");
+    }
 
     let cells = x.clone().count() * y.clone().count();
     let area = CELL_METRES.powi(2);
     replay_days(world, days, &header, |out, start, world, budget| {
         let mut totals = vec![Water::default(); terms.len()];
         let mut ground_head = 0.0;
+        let mut snow_totals = [0.0; 5];
+        let mut subsoil = 0.0;
+        let snow_heat = world.heat().filter(|_| tracks_snow);
         let [
             mut rain,
             mut cloud_rain,
@@ -1619,6 +1629,18 @@ fn ground_series_csv(
                 cloud_rain += cell.upper_rain_m;
                 rain_evaporation += cell.upper_rain_evaporated_m;
                 surface_evaporation += cell.evaporation.depth;
+                if let Some(heat) = snow_heat {
+                    for (total, amount) in snow_totals.iter_mut().zip([
+                        cell.snow_initial_m,
+                        cell.snow_final_m,
+                        cell.snowfall_m,
+                        cell.snowmelt_m,
+                        cell.snow_balance_error_m(),
+                    ]) {
+                        *total += amount;
+                    }
+                    subsoil += heat.columns()[i].soil_k()[1];
+                }
                 for (total, (_, read)) in totals.iter_mut().zip(&terms) {
                     let parcel = read(cell);
                     total.depth += parcel.depth;
@@ -1649,6 +1671,12 @@ fn ground_series_csv(
                 total.salt * area,
                 total.nutrient * area,
             )?;
+        }
+        if tracks_snow {
+            for amount in snow_totals {
+                write!(out, ",{:.12e}", amount * area)?;
+            }
+            write!(out, ",{:.12e}", subsoil / cells as f64)?;
         }
         writeln!(out)
     })

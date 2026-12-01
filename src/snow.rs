@@ -2,16 +2,20 @@
 
 use crate::heat::{AIR_CAPACITY, HeatColumn};
 use crate::ice_phase::FUSION_J_KG;
+use crate::soil_heat::SnowInsulation;
 use crate::world::CELLS;
 
 const FREEZING_K: f64 = 273.15;
 const FUSION_J_M3: f64 = 1_000.0 * FUSION_J_KG;
+const PACK_DENSITY_KG_M3: f64 = 250.0;
+const PACK_CONDUCTIVITY_W_M_K: f64 = 0.15;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snow {
     pub(crate) depth_m: Vec<f64>,
     pub fallen_m: f64,
     pub melted_m: f64,
+    pub(crate) insulates: bool,
 }
 
 impl Snow {
@@ -20,6 +24,7 @@ impl Snow {
             depth_m: vec![0.0; CELLS],
             fallen_m: 0.0,
             melted_m: 0.0,
+            insulates: false,
         }
     }
 
@@ -38,6 +43,21 @@ impl Snow {
     /// Fractional snow cover in the current surface-albedo approximation.
     pub fn cover(&self, cell: usize) -> f64 {
         (self.depth(cell) / 0.025).min(1.0)
+    }
+
+    pub fn has_insulation(&self) -> bool {
+        self.insulates
+    }
+
+    pub(crate) fn insulation(&self, cell: usize) -> Option<SnowInsulation> {
+        let cover = self.cover(cell);
+        (self.insulates && cover > 0.0).then(|| {
+            let thickness_m = self.depth(cell) * 1_000.0 / (PACK_DENSITY_KG_M3 * cover);
+            SnowInsulation {
+                cover,
+                resistance_m2_k_w: thickness_m / PACK_CONDUCTIVITY_W_M_K,
+            }
+        })
     }
 
     /// Partition precipitation arriving at ground level. When the lower-air

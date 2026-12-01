@@ -33,6 +33,7 @@ pub(crate) struct SurfaceForcing {
     pub condensation_heats_air: bool,
     pub ice_cover: f64,
     pub snow_cover: f64,
+    pub snow_insulation: Option<crate::soil_heat::SnowInsulation>,
     pub extra_longwave_w_m2: f64,
 }
 
@@ -336,12 +337,15 @@ impl Heat {
             albedo,
             evaporated_kg_m2: 1_000.0 * forcing.evaporated_m,
         };
-        let soil_air = column.soil.step(boundary, SECONDS).unwrap_or_else(|| {
-            panic!(
-                "soil heat step at cell {cell} with {boundary:?}, starting from {:?}",
-                column.soil.temperatures_k()
-            )
-        });
+        let soil_air = column
+            .soil
+            .step_with_snow(boundary, SECONDS, forcing.snow_insulation)
+            .unwrap_or_else(|| {
+                panic!(
+                    "soil heat step at cell {cell} with {boundary:?}, starting from {:?}",
+                    column.soil.temperatures_k()
+                )
+            });
         // Exchange with the unresolved air above the column on a provisional mixing timescale.
         let exchange = if forcing.condensation_heats_air {
             AIR_CAPACITY / VENTILATION_SECONDS
@@ -681,6 +685,7 @@ mod tests {
             condensation_heats_air: true,
             ice_cover: 0.0,
             snow_cover: 0.0,
+            snow_insulation: None,
             extra_longwave_w_m2: 0.0,
         };
         assert_eq!(

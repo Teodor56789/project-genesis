@@ -436,7 +436,9 @@ Use **--snowpack** to enable temperature-driven condensation and a separate grou
 & $engine inspect runs\snow-study.genesis --budget | Set-Content runs\snow-budget.csv
 ```
 
-The snow map and per-cell CSV report water equivalent. The daily budget reports initial and final snow storage, snowfall, meltwater, and the snow balance. Use **--water-series** to follow those quantities for the whole test map or a selected rectangle. The `rain_m3` column counts all precipitation reaching the ground, including the portion routed into snow. This experiment uses a single ground store and lower-air temperature for phase partition. In-cloud ice, snow insulation, wind redistribution, compaction, and avalanches remain on the roadmap.
+The snow map and per-cell CSV report water equivalent. The daily budget reports initial and final snow storage, snowfall, meltwater, and the snow balance. Use **--water-series** for a breakdown by terrain type or **--ground-series** to compare snow changes, subsoil temperature, infiltration, and groundwater exchange in the same area. The water series `rain_m3` column counts all precipitation reaching the ground, including snow.
+
+Use **--snow-insulation** to enable the pack and add thermal resistance below the modeled surface. As snow deepens, less heat passes through the snow-covered portion of the cell. Bare and snow-covered areas conduct in parallel. The experiment assumes a density of 250 kg/m³ and a conductivity of 0.15 W/(m·K). It uses the existing surface temperature for radiation and melt. Snow with independent temperature layers, compaction, in-cloud ice, wind redistribution, and avalanches remain on the roadmap. Checkpoints with insulation require a reader that supports the new rule. [Sturm and colleagues on snow conductivity](https://www.cambridge.org/core/journals/journal-of-glaciology/article/thermal-conductivity-of-seasonal-snow/7888DCB1F06AFFC755B6D4D567833925)
 
 ### Optional CO₂ heat feedback
 

@@ -63,6 +63,7 @@ const CHANNEL_WIDTH_FLAG: u64 = 1 << 26;
 const SNOWPACK_FLAG: u64 = 1 << 27;
 const PAIRED_REPRODUCTION_FLAG: u64 = 1 << 28;
 const SOIL_RECHARGE_FLAG: u64 = 1 << 29;
+const SNOW_INSULATION_FLAG: u64 = 1 << 30;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -399,6 +400,11 @@ fn encode(state: &State) -> Vec<u8> {
                 }
                 | if state.soil_water.is_some() {
                     SOIL_RECHARGE_FLAG
+                } else {
+                    0
+                }
+                | if state.snow.as_ref().is_some_and(Snow::has_insulation) {
+                    SNOW_INSULATION_FLAG
                 } else {
                     0
                 },
@@ -826,6 +832,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let snowpack = flags & SNOWPACK_FLAG != 0;
     let paired_reproduction = flags & PAIRED_REPRODUCTION_FLAG != 0;
     let soil_recharge = flags & SOIL_RECHARGE_FLAG != 0;
+    let snow_insulation = flags & SNOW_INSULATION_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -853,7 +860,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | CHANNEL_WIDTH_FLAG
         | SNOWPACK_FLAG
         | PAIRED_REPRODUCTION_FLAG
-        | SOIL_RECHARGE_FLAG;
+        | SOIL_RECHARGE_FLAG
+        | SNOW_INSULATION_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -906,6 +914,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || soil_recharge)))
         || ((shared_channel_flow || custom_channel_width) && !inset_channels)
         || (snowpack && !thermal_condensation)
+        || (snow_insulation && !snowpack)
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1392,6 +1401,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             depth_m,
             fallen_m,
             melted_m,
+            insulates: snow_insulation,
         };
         if (snow.inventory() - fallen_m + melted_m).abs() > 1e-8 * (fallen_m + melted_m) {
             return Err(invalid("snowpack does not balance"));
@@ -2163,7 +2173,7 @@ mod tests {
             42,
             false,
             Processes {
-                snowpack: true,
+                snow_insulation: true,
                 ..Processes::default()
             },
         );
@@ -2181,6 +2191,7 @@ mod tests {
         assert!(original.snow().unwrap().depth(i) > 0.0);
         let bytes = encode(original.state());
         let mut restarted = decode(&bytes).unwrap();
+        assert!(restarted.snow().unwrap().has_insulation());
         assert_eq!(encode(restarted.state()), bytes);
         for _ in 0..23 {
             original.step();
@@ -2255,6 +2266,7 @@ mod tests {
             snowpack: true,
             paired_reproduction: true,
             soil_recharge: true,
+            snow_insulation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
@@ -2285,6 +2297,7 @@ mod tests {
         assert!(restarted.heat().unwrap().has_finite_rain_evaporation());
         assert!(restarted.landslides().is_some());
         assert!(restarted.soil_water().is_some());
+        assert!(restarted.snow().unwrap().has_insulation());
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());
             world.step();

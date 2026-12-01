@@ -17,6 +17,12 @@ pub struct Boundary {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct SnowInsulation {
+    pub(crate) cover: f64,
+    pub(crate) resistance_m2_k_w: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Transfers {
     pub net_radiation_j_m2: f64,
     pub sensible_j_m2: f64,
@@ -75,6 +81,15 @@ impl Soil {
     }
 
     pub fn step(&mut self, boundary: Boundary, seconds: f64) -> Option<Transfers> {
+        self.step_with_snow(boundary, seconds, None)
+    }
+
+    pub(crate) fn step_with_snow(
+        &mut self,
+        boundary: Boundary,
+        seconds: f64,
+        snow: Option<SnowInsulation>,
+    ) -> Option<Transfers> {
         if !(0.0..=900.0).contains(&seconds)
             || !(200.0..=350.0).contains(&boundary.air_k)
             || !(200.0..=350.0).contains(&boundary.deep_ground_k)
@@ -102,9 +117,16 @@ impl Soil {
         let air_link = seconds * SENSIBLE_CONDUCTANCE;
         let mut diagonal = self.capacities_j_m2_k;
         let mut right: [f64; 4] = std::array::from_fn(|i| diagonal[i] * self.temperatures_k[i]);
-        let links: [f64; 3] = std::array::from_fn(|i| {
+        let mut links: [f64; 3] = std::array::from_fn(|i| {
             seconds * self.conductivity_w_m_k / (0.5 * (THICKNESS_M[i] + THICKNESS_M[i + 1]))
         });
+        if let Some(snow) = snow {
+            // The top node represents the radiating surface. The next node
+            // exchanges heat through bare and snow-covered areas in parallel.
+            let bare_resistance = 0.5 * (THICKNESS_M[0] + THICKNESS_M[1]) / self.conductivity_w_m_k;
+            let covered_link = seconds / (bare_resistance + snow.resistance_m2_k_w);
+            links[0] = (1.0 - snow.cover) * links[0] + snow.cover * covered_link;
+        }
         for (i, &link) in links.iter().enumerate() {
             diagonal[i] += link;
             diagonal[i + 1] += link;
@@ -143,6 +165,43 @@ impl Soil {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snow_resistance_reduces_subsoil_cooling_without_losing_energy() {
+        let boundary = Boundary {
+            air_k: 263.0,
+            deep_ground_k: 281.0,
+            incoming_shortwave_w_m2: 0.0,
+            incoming_longwave_w_m2: 245.0,
+            albedo: 0.78,
+            evaporated_kg_m2: 0.0,
+        };
+        let run = |cover| {
+            let mut soil = Soil::new(281.0, 0.4).unwrap();
+            let initial = soil.energy_j_m2();
+            let mut boundary_energy = 0.0;
+            for _ in 0..96 {
+                boundary_energy += soil
+                    .step_with_snow(
+                        boundary,
+                        900.0,
+                        (cover > 0.0).then_some(SnowInsulation {
+                            cover,
+                            resistance_m2_k_w: 1.0,
+                        }),
+                    )
+                    .unwrap()
+                    .net_j_m2();
+            }
+            assert!((soil.energy_j_m2() - initial - boundary_energy).abs() < 1e-4);
+            soil.temperatures_k()
+        };
+        let bare = run(0.0);
+        let patchy = run(0.5);
+        let covered = run(1.0);
+        assert!(bare[1] < patchy[1] && patchy[1] < covered[1]);
+        assert!(covered[0] < bare[0]);
+    }
 
     fn trial(saturation: f64, dt: f64) -> (f64, f64) {
         let mut soil = Soil::new(291.0, saturation).unwrap();

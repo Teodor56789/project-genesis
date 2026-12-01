@@ -615,6 +615,7 @@ pub struct Processes {
     pub regional_air_humidity_percent: Option<u8>,
     pub ice: bool,
     pub snowpack: bool,
+    pub snow_insulation: bool,
     pub soil_recharge: bool,
     pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
@@ -936,8 +937,10 @@ impl World {
         let air_gas_transport = processes.air_gas_transport || air_circulation;
         let air_heat_transport = processes.air_heat_transport || air_gas_transport;
         let air_momentum = processes.air_momentum || air_heat_transport;
-        let thermal_condensation =
-            processes.thermal_condensation || processes.snowpack || upper_air;
+        let thermal_condensation = processes.thermal_condensation
+            || processes.snowpack
+            || processes.snow_insulation
+            || upper_air;
         let terrain_seed = (processes.seeded_terrain
             || processes.tributary_terrain
             || processes.estuary_terrain
@@ -1007,7 +1010,11 @@ impl World {
                 air
             }),
             ice: processes.ice.then(Ice::found),
-            snow: processes.snowpack.then(Snow::found),
+            snow: (processes.snowpack || processes.snow_insulation).then(|| {
+                let mut snow = Snow::found();
+                snow.insulates = processes.snow_insulation;
+                snow
+            }),
             soil_water: processes
                 .soil_recharge
                 .then(crate::soil_water::SoilWater::found),
@@ -2069,6 +2076,11 @@ impl World {
                         condensation_heats_air: self.state.thermal_condensation,
                         ice_cover,
                         snow_cover,
+                        snow_insulation: self
+                            .state
+                            .snow
+                            .as_ref()
+                            .and_then(|snow| snow.insulation(i)),
                         extra_longwave_w_m2,
                     },
                 );
