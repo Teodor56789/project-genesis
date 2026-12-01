@@ -11,6 +11,20 @@ const WATER_CAPACITY: f64 = 4.18e6;
 pub(crate) const MAX_SURFACE_WATER_CAPACITY: f64 = 0.25 * WATER_CAPACITY;
 const LATENT_J_PER_M3: f64 = 2.45e9;
 const SUBLIMATION_J_PER_M3: f64 = LATENT_J_PER_M3 + FUSION_J_M3;
+const FALL_DISTANCE_M: f64 = 1_000.0;
+const RAIN_FALL_SECONDS: f64 = FALL_DISTANCE_M / 5.0;
+const SNOW_FALL_SECONDS: f64 = FALL_DISTANCE_M / 1.0;
+const PREVIOUS_SNOW_SECONDS: f64 = SNOW_FALL_SECONDS - SECONDS;
+const _: () = {
+    assert!(PREVIOUS_SNOW_SECONDS > 0.0);
+    assert!(PREVIOUS_SNOW_SECONDS < RAIN_FALL_SECONDS);
+    assert!(RAIN_FALL_SECONDS < SECONDS);
+};
+// Representative particle properties for finite exchange, independent of snowpack density.
+const AGGREGATE_RADIUS_M: f64 = 0.0015;
+const AGGREGATE_DENSITY_KG_M3: f64 = 140.0;
+const AGGREGATE_VENTILATION: f64 = 1.5;
+const VAPOR_DIFFUSIVITY_M2_S: f64 = 2.4e-5;
 const MIX: f64 = 0.012;
 const VENTILATION_SECONDS: f64 = 6.0 * 3600.0;
 pub(crate) const UPPER_LAPSE_K: f64 = 6.5;
@@ -137,6 +151,7 @@ pub struct Heat {
     pub(crate) columns: Vec<HeatColumn>,
     pub(crate) upper_vapor_m: Option<Vec<f64>>,
     pub(crate) clouds: Option<Vec<UpperCloud>>,
+    pub(crate) snow_in_transit_m: Option<Vec<f64>>,
     pub(crate) cloud_shading: bool,
     pub(crate) cloud_infrared: bool,
     pub(crate) regional_air: Option<RegionalAir>,
@@ -178,6 +193,7 @@ impl Heat {
             columns,
             upper_vapor_m: upper_air.then(|| vec![0.0; CELLS]),
             clouds: None,
+            snow_in_transit_m: None,
             cloud_shading: false,
             cloud_infrared: false,
             regional_air: None,
@@ -264,6 +280,10 @@ impl Heat {
         self.upper_vapor_m.as_deref()
     }
 
+    pub fn snow_in_transit_m(&self) -> Option<&[f64]> {
+        self.snow_in_transit_m.as_deref()
+    }
+
     pub fn has_rain_recycling(&self) -> bool {
         self.rain_recycling
     }
@@ -289,8 +309,11 @@ impl Heat {
         let heat = self.clouds().map_or(vapor, |clouds| {
             vapor + AIR_CAPACITY * clouds.iter().map(|cloud| cloud.temperature_k).sum::<f64>()
         });
-        self.regional_air()
-            .map_or(heat, |air| heat + air.heat_inventory())
+        let heat = self
+            .regional_air()
+            .map_or(heat, |air| heat + air.heat_inventory());
+        self.snow_in_transit_m()
+            .map_or(heat, |snow| heat - FUSION_J_M3 * snow.iter().sum::<f64>())
     }
 
     pub(crate) fn evaporation_limit_m(&self, cell: usize, vapor_m: f64) -> f64 {
@@ -475,35 +498,36 @@ impl Heat {
                 (condensed, condensed, 0.0)
             };
             let air = &mut self.columns[i].air_k;
-            let flight = if snow_formed > 0.0 {
-                SnowInFlight::through_lower_air(snow_formed, air, &mut stores[AIR].depth)
+            let lower_vapor = &mut stores[AIR].depth;
+            let arrival = if let Some(transit) = &mut self.snow_in_transit_m
+                && (snow_formed > 0.0 || transit[i] > 0.0)
+            {
+                let (arrival, remaining_m) = advance_snow_transit(
+                    falling - snow_formed,
+                    snow_formed,
+                    transit[i],
+                    air,
+                    lower_vapor,
+                );
+                transit[i] = remaining_m;
+                arrival
             } else {
-                SnowInFlight::default()
+                instant_precipitation(
+                    falling,
+                    snow_formed,
+                    falling_snow,
+                    self.rain_recycling,
+                    self.finite_rain_evaporation,
+                    air,
+                    lower_vapor,
+                )
             };
-            let falling_rain = if falling_snow {
-                falling - snow_formed + flight.melted_m
-            } else {
-                falling
-            };
-            let evaporated = if self.rain_recycling && falling_rain > 0.0 {
-                let limit = if self.finite_rain_evaporation {
-                    falling_rain * drop_evaporation_fraction(*air, stores[AIR].depth)
-                } else {
-                    falling_rain
-                };
-                let depth = rain_evaporation_m(*air, stores[AIR].depth, limit);
-                *air -= LATENT_J_PER_M3 * depth / AIR_CAPACITY;
-                stores[AIR].depth += depth;
-                depth
-            } else {
-                0.0
-            };
-            let liquid_at_ground = falling_rain - evaporated;
+            let liquid_at_ground = arrival.rain_m;
             let (ground_rain, snowfall) = if falling_snow {
                 if let Some(pack) = snow.as_deref_mut() {
-                    pack.receive_solid(i, flight.solid_m);
+                    pack.receive_solid(i, arrival.snow.solid_m);
                 }
-                (liquid_at_ground, flight.solid_m)
+                (liquid_at_ground, arrival.snow.solid_m)
             } else {
                 let snowfall = snow
                     .as_deref_mut()
@@ -520,11 +544,11 @@ impl Heat {
             if RECORD {
                 budget[i].upper_rain_m += falling;
                 budget[i].upper_vapor_to_liquid_m += phase;
-                budget[i].upper_rain_evaporated_m += evaporated;
+                budget[i].upper_rain_evaporated_m += arrival.evaporated_m;
                 budget[i].upper_snow_formed_m += snow_formed;
-                budget[i].upper_snow_melted_m += flight.melted_m;
-                budget[i].upper_snow_sublimated_m += flight.sublimated_m;
-                budget[i].upper_snow_at_ground_m += flight.solid_m;
+                budget[i].upper_snow_melted_m += arrival.snow.melted_m;
+                budget[i].upper_snow_sublimated_m += arrival.snow.sublimated_m;
+                budget[i].upper_snow_at_ground_m += arrival.snow.solid_m;
                 budget[i].rain.depth += ground_total;
                 budget[i].snowfall_m += snowfall;
             }
@@ -538,11 +562,180 @@ impl Heat {
     }
 }
 
+struct PrecipitationArrival {
+    rain_m: f64,
+    snow: SnowInFlight,
+    evaporated_m: f64,
+}
+
+fn instant_precipitation(
+    falling: f64,
+    snow_formed: f64,
+    falling_snow: bool,
+    rain_recycling: bool,
+    finite_rain_evaporation: bool,
+    air: &mut f64,
+    vapor: &mut f64,
+) -> PrecipitationArrival {
+    let snow = if snow_formed > 0.0 {
+        SnowInFlight::through_lower_air(snow_formed, air, vapor)
+    } else {
+        SnowInFlight::default()
+    };
+    let falling_rain = if falling_snow {
+        falling - snow_formed + snow.melted_m
+    } else {
+        falling
+    };
+    let evaporated_m = if rain_recycling && falling_rain > 0.0 {
+        let limit = if finite_rain_evaporation {
+            falling_rain * drop_evaporation_fraction(*air, *vapor)
+        } else {
+            falling_rain
+        };
+        let depth = rain_evaporation_m(*air, *vapor, limit);
+        *air -= LATENT_J_PER_M3 * depth / AIR_CAPACITY;
+        *vapor += depth;
+        depth
+    } else {
+        0.0
+    };
+    PrecipitationArrival {
+        rain_m: falling_rain - evaporated_m,
+        snow,
+        evaporated_m,
+    }
+}
+
 #[derive(Default)]
 struct SnowInFlight {
     solid_m: f64,
     melted_m: f64,
     sublimated_m: f64,
+}
+
+struct SnowTransit {
+    rain_m: f64,
+    new_snow_m: f64,
+    arriving_snow_m: f64,
+    evaporated_m: f64,
+    melted_m: f64,
+    sublimated_m: f64,
+}
+
+fn advance_snow_transit(
+    rain_m: f64,
+    new_snow_m: f64,
+    arriving_snow_m: f64,
+    air_k: &mut f64,
+    vapor_m: &mut f64,
+) -> (PrecipitationArrival, f64) {
+    let mut flight = SnowTransit {
+        rain_m,
+        new_snow_m,
+        arriving_snow_m,
+        evaporated_m: 0.0,
+        melted_m: 0.0,
+        sublimated_m: 0.0,
+    };
+    // Both cohorts begin this tick in the same column. The previous cohort
+    // lands first, then rain, while new snow stays in flight until next tick.
+    flight.expose(air_k, vapor_m, PREVIOUS_SNOW_SECONDS);
+    let ground_snow = std::mem::take(&mut flight.arriving_snow_m);
+    flight.expose(air_k, vapor_m, RAIN_FALL_SECONDS - PREVIOUS_SNOW_SECONDS);
+    let ground_rain = std::mem::take(&mut flight.rain_m);
+    flight.expose(air_k, vapor_m, SECONDS - RAIN_FALL_SECONDS);
+    (
+        PrecipitationArrival {
+            rain_m: ground_rain + flight.rain_m,
+            snow: SnowInFlight {
+                solid_m: ground_snow,
+                melted_m: flight.melted_m,
+                sublimated_m: flight.sublimated_m,
+            },
+            evaporated_m: flight.evaporated_m,
+        },
+        flight.new_snow_m,
+    )
+}
+
+impl SnowTransit {
+    fn expose(&mut self, air_k: &mut f64, vapor_m: &mut f64, seconds: f64) {
+        let snow_m = self.new_snow_m + self.arriving_snow_m;
+        if self.rain_m == 0.0 && snow_m == 0.0 {
+            return;
+        }
+        let rain_limit = if self.rain_m > 0.0 {
+            self.rain_m * drop_evaporation_fraction_over(*air_k, *vapor_m, seconds)
+        } else {
+            0.0
+        };
+        let snow_limit = if snow_m > 0.0 {
+            let deficit = (snow_saturation_depth_m(*air_k) - *vapor_m).max(0.0);
+            let loss = 2.0 * VAPOR_DIFFUSIVITY_M2_S * AGGREGATE_VENTILATION * deficit * seconds
+                / AGGREGATE_DENSITY_KG_M3;
+            snow_m * particle_mass_loss(loss / AGGREGATE_RADIUS_M.powi(2))
+        } else {
+            0.0
+        };
+        let (shared_rain, sublimated) =
+            share_precipitation_vapor(*air_k, *vapor_m, rain_limit, snow_limit);
+        *air_k -=
+            (LATENT_J_PER_M3 * shared_rain + SUBLIMATION_J_PER_M3 * sublimated) / AIR_CAPACITY;
+        *vapor_m += shared_rain + sublimated;
+        // Below freezing, droplets may still evaporate between ice and liquid saturation.
+        let extra_rain = if rain_limit > shared_rain {
+            rain_evaporation_m(*air_k, *vapor_m, rain_limit - shared_rain)
+        } else {
+            0.0
+        };
+        *air_k -= LATENT_J_PER_M3 * extra_rain / AIR_CAPACITY;
+        *vapor_m += extra_rain;
+        let evaporated = shared_rain + extra_rain;
+        self.rain_m = (self.rain_m - evaporated).max(0.0);
+        self.evaporated_m += evaporated;
+        self.sublimated_m += sublimated;
+        if snow_m > 0.0 {
+            let unmelted = snow_m - sublimated;
+            let melted = melt_aggregate(unmelted, *air_k, seconds);
+            *air_k -= FUSION_J_M3 * melted / AIR_CAPACITY;
+            self.melted_m += melted;
+            self.rain_m += melted;
+            let surviving = (unmelted - melted) / snow_m;
+            self.arriving_snow_m *= surviving;
+            self.new_snow_m *= surviving;
+        }
+    }
+}
+
+fn share_precipitation_vapor(air_k: f64, vapor_m: f64, rain: f64, snow: f64) -> (f64, f64) {
+    if snow == 0.0 {
+        return (0.0, 0.0);
+    }
+    let total = rain + snow;
+    let rain_share = rain / total;
+    let latent_j_per_m3 = LATENT_J_PER_M3 * rain_share + SUBLIMATION_J_PER_M3 * (1.0 - rain_share);
+    let transfer = precipitation_vaporization_m(
+        air_k,
+        vapor_m,
+        total,
+        latent_j_per_m3,
+        snow_saturation_depth_m,
+    );
+    let liquid = (transfer * rain_share).min(rain);
+    (liquid, (transfer - liquid).min(snow))
+}
+
+fn melt_aggregate(snow_m: f64, air_k: f64, seconds: f64) -> f64 {
+    const AIR_CONDUCTIVITY_W_M_K: f64 = 0.024;
+    let warmth = (air_k - FREEZING_K).max(0.0);
+    let fusion_j_kg = FUSION_J_M3 / 1000.0;
+    let radius_squared_loss =
+        2.0 * AIR_CONDUCTIVITY_W_M_K * AGGREGATE_VENTILATION * warmth * seconds
+            / (AGGREGATE_DENSITY_KG_M3 * fusion_j_kg);
+    let kinetic_limit =
+        snow_m * particle_mass_loss(radius_squared_loss / AGGREGATE_RADIUS_M.powi(2));
+    kinetic_limit.min(warmth * AIR_CAPACITY / FUSION_J_M3)
 }
 
 impl SnowInFlight {
@@ -604,17 +797,23 @@ impl UpperCloud {
 }
 
 fn drop_evaporation_fraction(air_k: f64, vapor_m: f64) -> f64 {
+    drop_evaporation_fraction_over(air_k, vapor_m, RAIN_FALL_SECONDS)
+}
+
+fn drop_evaporation_fraction_over(air_k: f64, vapor_m: f64, seconds: f64) -> f64 {
     const RADIUS_M: f64 = 0.0007;
-    const FALL_SECONDS: f64 = 1000.0 / 5.0;
-    const VAPOR_DIFFUSIVITY_M2_S: f64 = 2.4e-5;
     const VENTILATION: f64 = 6.0;
     const LIQUID_DENSITY_KG_M3: f64 = 1000.0;
     // Over the 1 km air column, a metre of water equivalent is numerically
     // a kilogram of vapor per cubic metre of air.
     let deficit = (saturation_depth_m(air_k) - vapor_m).max(0.0);
     let radius_squared_loss =
-        2.0 * VAPOR_DIFFUSIVITY_M2_S * VENTILATION * deficit * FALL_SECONDS / LIQUID_DENSITY_KG_M3;
-    let remaining_area = (1.0 - radius_squared_loss / RADIUS_M.powi(2)).max(0.0);
+        2.0 * VAPOR_DIFFUSIVITY_M2_S * VENTILATION * deficit * seconds / LIQUID_DENSITY_KG_M3;
+    particle_mass_loss(radius_squared_loss / RADIUS_M.powi(2))
+}
+
+fn particle_mass_loss(fractional_area_loss: f64) -> f64 {
+    let remaining_area = (1.0 - fractional_area_loss).max(0.0);
     1.0 - remaining_area * remaining_area.sqrt()
 }
 
@@ -719,6 +918,89 @@ mod tests {
         let trace = SnowInFlight::through_lower_air(0.00001, &mut 265.0, &mut 0.0);
         assert_eq!(trace.sublimated_m, 0.00001);
         assert_eq!(trace.solid_m, 0.0);
+    }
+
+    #[test]
+    fn new_snow_survives_until_the_next_tick_in_saturated_cold_air() {
+        let mut air_k = 265.0;
+        let mut vapor_m = snow_saturation_depth_m(air_k);
+        let formed = 0.004;
+        let (first, in_transit) = advance_snow_transit(0.0, formed, 0.0, &mut air_k, &mut vapor_m);
+        assert_eq!(first.snow.solid_m, 0.0);
+        assert_eq!(first.snow.sublimated_m, 0.0);
+        assert_eq!(first.snow.melted_m, 0.0);
+        assert_eq!(in_transit, formed);
+
+        let (second, in_transit) =
+            advance_snow_transit(0.0, 0.0, in_transit, &mut air_k, &mut vapor_m);
+        assert_eq!(second.snow.solid_m, formed);
+        assert_eq!(in_transit, 0.0);
+        assert_eq!(air_k, 265.0);
+    }
+
+    #[test]
+    fn finite_snow_exposure_increases_partial_losses() {
+        let air_k = 265.0;
+        let vapor_m = 0.5 * snow_saturation_depth_m(air_k);
+        let initial_m = 0.003;
+        let run =
+            |new, prior| advance_snow_transit(0.0, new, prior, &mut { air_k }, &mut { vapor_m });
+        let (brief, _) = run(0.0, initial_m);
+        let (long, pending) = run(initial_m, 0.0);
+        assert!(brief.snow.sublimated_m > 0.0);
+        assert!(long.snow.sublimated_m > brief.snow.sublimated_m);
+        assert!(pending > 0.0);
+        let brief_melt = melt_aggregate(initial_m, FREEZING_K + 0.5, 100.0);
+        let long_melt = melt_aggregate(initial_m, FREEZING_K + 0.5, 800.0);
+        assert!(0.0 < brief_melt && brief_melt < long_melt && long_melt < initial_m);
+    }
+
+    #[test]
+    fn rain_and_snow_share_local_vapor_capacity_but_use_distinct_saturation() {
+        let air_k = 265.0;
+        let ice = snow_saturation_depth_m(air_k);
+        let liquid = saturation_depth_m(air_k);
+        let vapor_m = 0.5 * (ice + liquid);
+        let (arrival, _) =
+            advance_snow_transit(0.004, 0.003, 0.002, &mut { air_k }, &mut { vapor_m });
+        assert!(arrival.evaporated_m > 0.0);
+        assert_eq!(arrival.snow.sublimated_m, 0.0);
+        assert_eq!(arrival.snow.solid_m, 0.002);
+
+        let vapor_m = ice - 0.0001;
+        let (rain, snow) = share_precipitation_vapor(air_k, vapor_m, 0.001, 0.001);
+        let (_, snow_alone) = share_precipitation_vapor(air_k, vapor_m, 0.0, 0.001);
+        assert!(rain > 0.0 && snow > 0.0 && snow < snow_alone);
+    }
+
+    #[test]
+    fn rain_and_both_snow_cohorts_conserve_water_and_enthalpy() {
+        let initial_air_k = 274.8;
+        let initial_vapor_m = 0.98 * saturation_depth_m(initial_air_k);
+        let rain_m = 0.003;
+        let new_snow_m = 0.005;
+        let prior_snow_m = 0.003;
+        let mut air_k = initial_air_k;
+        let mut vapor_m = initial_vapor_m;
+        let (arrival, pending) =
+            advance_snow_transit(rain_m, new_snow_m, prior_snow_m, &mut air_k, &mut vapor_m);
+
+        assert!(arrival.evaporated_m > 0.0);
+        assert!(arrival.snow.sublimated_m > 0.0);
+        assert!(arrival.snow.melted_m > 0.0);
+        assert!(arrival.snow.solid_m > 0.0 && pending > 0.0);
+        assert!(
+            (vapor_m - initial_vapor_m - arrival.evaporated_m - arrival.snow.sublimated_m).abs()
+                < 1e-14
+        );
+        let initial_water = rain_m + new_snow_m + prior_snow_m + initial_vapor_m;
+        let remaining_water = arrival.rain_m + arrival.snow.solid_m + pending + vapor_m;
+        assert!((remaining_water - initial_water).abs() < 1e-14);
+        let initial_heat = AIR_CAPACITY * initial_air_k + LATENT_J_PER_M3 * initial_vapor_m
+            - FUSION_J_M3 * (new_snow_m + prior_snow_m);
+        let remaining_heat = AIR_CAPACITY * air_k + LATENT_J_PER_M3 * vapor_m
+            - FUSION_J_M3 * (arrival.snow.solid_m + pending);
+        assert!((remaining_heat - initial_heat).abs() < 1e-6);
     }
 
     #[test]

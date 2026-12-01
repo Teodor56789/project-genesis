@@ -69,6 +69,7 @@ Run options
   --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
   --snow-insulation     Slow heat exchange through ground snow cover (new/bench)
   --falling-snow        Form, melt and sublimate snow before it reaches the ground (new/bench)
+  --finite-snow-flight  Limit snow exchange rates and let solid snow fall across ticks (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
@@ -363,6 +364,10 @@ impl Options {
                 options.processes.falling_snow = true;
                 continue;
             }
+            if name == "--finite-snow-flight" && mode != "resume" {
+                options.processes.finite_snow_flight = true;
+                continue;
+            }
             if name == "--soil-recharge" && mode != "resume" {
                 options.processes.soil_recharge = true;
                 continue;
@@ -484,13 +489,14 @@ impl Options {
                 && !options.processes.air_circulation
                 && !options.processes.warm_clouds
                 && !options.processes.falling_snow
+                && !options.processes.finite_snow_flight
                 && !options.processes.cloud_shading
                 && !options.processes.cloud_infrared
                 && !options.processes.regional_air
                 && options.processes.regional_air_humidity_percent.is_none()
             {
                 return Err(usage(
-                    "founding air settings require --atmosphere, --greenhouse, --volcanism, --lava-flow, --karst, --vegetation, --root-stability, --air-gas-transport, --air-circulation, --warm-clouds, --falling-snow, --cloud-shading, --cloud-infrared, or --regional-air",
+                    "founding air settings require --atmosphere, --greenhouse, --volcanism, --lava-flow, --karst, --vegetation, --root-stability, --air-gas-transport, --air-circulation, --warm-clouds, --falling-snow, --finite-snow-flight, --cloud-shading, --cloud-infrared, or --regional-air",
                 ));
             }
             let founding = FoundingAir::new(

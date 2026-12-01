@@ -747,6 +747,12 @@ pub fn describe(world: &World) {
             println!("Falling precipitation can freeze, melt, or sublimate between air layers.");
         }
     }
+    if let Some(transit) = world.heat().and_then(|heat| heat.snow_in_transit_m()) {
+        println!(
+            "Snow in flight | stored {:.9} m³ water equivalent",
+            transit.iter().sum::<f64>() * area
+        );
+    }
     if let Some(soil) = world.soil_water() {
         let water = soil.inventory();
         println!(
@@ -1606,11 +1612,18 @@ fn ground_series_csv(
     }
     let tracks_snow = world.snow().is_some();
     let tracks_falling_snow = world.snow().is_some_and(|snow| snow.has_falling_snow());
+    let tracks_snow_transit = world
+        .heat()
+        .and_then(|heat| heat.snow_in_transit_m())
+        .is_some();
     if tracks_snow {
         header.push_str(",snow_initial_m3,snow_final_m3,snowfall_m3,snowmelt_m3,snow_balance_error_m3,final_mean_second_soil_layer_k");
     }
     if tracks_falling_snow {
         header.push_str(FALLING_SNOW_CSV_COLUMNS);
+    }
+    if tracks_snow_transit {
+        header.push_str(SNOW_TRANSIT_CSV_COLUMNS);
     }
 
     let cells = x.clone().count() * y.clone().count();
@@ -1620,6 +1633,7 @@ fn ground_series_csv(
         let mut ground_head = 0.0;
         let mut snow_totals = [0.0; 5];
         let mut falling_snow_totals = [0.0; 4];
+        let mut snow_transit_totals = [0.0; 3];
         let mut subsoil = 0.0;
         let snow_heat = world.heat().filter(|_| tracks_snow);
         let [
@@ -1641,6 +1655,14 @@ fn ground_series_csv(
                     for (total, amount) in falling_snow_totals
                         .iter_mut()
                         .zip(falling_snow_depths(cell))
+                    {
+                        *total += amount;
+                    }
+                }
+                if tracks_snow_transit {
+                    for (total, amount) in snow_transit_totals
+                        .iter_mut()
+                        .zip(snow_transit_depths(cell))
                     {
                         *total += amount;
                     }
@@ -1696,6 +1718,11 @@ fn ground_series_csv(
         }
         if tracks_falling_snow {
             for amount in falling_snow_totals {
+                write!(out, ",{:.12e}", amount * area)?;
+            }
+        }
+        if tracks_snow_transit {
+            for amount in snow_transit_totals {
                 write!(out, ",{:.12e}", amount * area)?;
             }
         }
@@ -1877,6 +1904,7 @@ fn flow_series_csv(world: World, days: u64, section: FlowSection) -> io::Result<
 
 const FALLING_SNOW_CSV_COLUMNS: &str =
     ",upper_snow_formed_m3,upper_snow_melted_m3,upper_snow_sublimated_m3,upper_snow_at_ground_m3";
+const SNOW_TRANSIT_CSV_COLUMNS: &str = ",upper_snow_transit_initial_m3,upper_snow_transit_final_m3,upper_snow_transit_balance_error_m3";
 
 fn falling_snow_depths(cell: &CellBudget) -> [f64; 4] {
     [
@@ -1884,6 +1912,14 @@ fn falling_snow_depths(cell: &CellBudget) -> [f64; 4] {
         cell.upper_snow_melted_m,
         cell.upper_snow_sublimated_m,
         cell.upper_snow_at_ground_m,
+    ]
+}
+
+fn snow_transit_depths(cell: &CellBudget) -> [f64; 3] {
+    [
+        cell.upper_snow_transit_initial_m,
+        cell.upper_snow_transit_final_m,
+        cell.falling_snow_balance_error_m(),
     ]
 }
 
@@ -1896,6 +1932,10 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     let ice = world.ice().is_some();
     let snow = world.snow().is_some();
     let falling_snow = world.snow().is_some_and(|snow| snow.has_falling_snow());
+    let snow_transit = world
+        .heat()
+        .and_then(|heat| heat.snow_in_transit_m())
+        .is_some();
     let soil = world.soil_water().is_some();
     let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
     let clouds = world.heat().and_then(|heat| heat.clouds()).is_some();
@@ -1967,6 +2007,9 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     }
     if falling_snow {
         write!(out, "{FALLING_SNOW_CSV_COLUMNS}")?;
+    }
+    if snow_transit {
+        write!(out, "{SNOW_TRANSIT_CSV_COLUMNS}")?;
     }
     if wind_heat {
         write!(out, ",wind_sensible_heat_j")?;
@@ -2104,6 +2147,11 @@ fn budget_csv(mut world: World) -> io::Result<()> {
         }
         if falling_snow {
             for amount in falling_snow_depths(cell) {
+                write!(out, ",{:.12e}", amount * area)?;
+            }
+        }
+        if snow_transit {
+            for amount in snow_transit_depths(cell) {
                 write!(out, ",{:.12e}", amount * area)?;
             }
         }

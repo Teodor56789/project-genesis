@@ -167,6 +167,8 @@ pub struct CellBudget {
     pub upper_snow_melted_m: f64,
     pub upper_snow_sublimated_m: f64,
     pub upper_snow_at_ground_m: f64,
+    pub upper_snow_transit_initial_m: f64,
+    pub upper_snow_transit_final_m: f64,
     pub routed_sensible_heat_j_m2: f64,
     pub routed_dry_gas_mol_m2: crate::atmosphere::Gases,
     pub wind_vertical_vapor_m: f64,
@@ -213,6 +215,7 @@ impl CellBudget {
         expected[AIR].depth += self.transpiration_depth;
         // The ground precipitation budget includes rain and snow that survived the fall.
         expected[AIR].depth += self.upper_rain_m - self.upper_exchange_m;
+        expected[AIR].depth += self.upper_snow_transit_initial_m - self.upper_snow_transit_final_m;
 
         let mut error = self.final_water;
         for layer in [SURFACE, GROUND, AIR, CAVE] {
@@ -231,6 +234,14 @@ impl CellBudget {
 
     pub fn snow_balance_error_m(&self) -> f64 {
         self.snow_final_m - (self.snow_initial_m + self.snowfall_m - self.snowmelt_m)
+    }
+
+    pub fn falling_snow_balance_error_m(&self) -> f64 {
+        self.upper_snow_transit_final_m
+            - (self.upper_snow_transit_initial_m + self.upper_snow_formed_m
+                - self.upper_snow_melted_m
+                - self.upper_snow_sublimated_m
+                - self.upper_snow_at_ground_m)
     }
 
     pub fn cloud_balance_error_m(&self) -> f64 {
@@ -621,6 +632,7 @@ pub struct Processes {
     pub snowpack: bool,
     pub snow_insulation: bool,
     pub falling_snow: bool,
+    pub finite_snow_flight: bool,
     pub soil_recharge: bool,
     pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
@@ -934,7 +946,8 @@ impl World {
             processes.regional_air || processes.regional_air_humidity_percent.is_some();
         let cloud_infrared = processes.cloud_infrared || regional_air;
         let cloud_shading = processes.cloud_shading || cloud_infrared;
-        let warm_clouds = processes.warm_clouds || cloud_shading || processes.falling_snow;
+        let falling_snow = processes.falling_snow || processes.finite_snow_flight;
+        let warm_clouds = processes.warm_clouds || cloud_shading || falling_snow;
         let air_circulation = processes.air_circulation || warm_clouds;
         let rain_recycling =
             processes.rain_recycling || air_circulation || processes.finite_rain_evaporation;
@@ -1015,14 +1028,12 @@ impl World {
                 air
             }),
             ice: processes.ice.then(Ice::found),
-            snow: (processes.snowpack || processes.snow_insulation || processes.falling_snow).then(
-                || {
-                    let mut snow = Snow::found();
-                    snow.insulates = processes.snow_insulation;
-                    snow.falling_snow = processes.falling_snow;
-                    snow
-                },
-            ),
+            snow: (processes.snowpack || processes.snow_insulation || falling_snow).then(|| {
+                let mut snow = Snow::found();
+                snow.insulates = processes.snow_insulation;
+                snow.falling_snow = falling_snow;
+                snow
+            }),
             soil_water: processes
                 .soil_recharge
                 .then(crate::soil_water::SoilWater::found),
@@ -1191,7 +1202,11 @@ impl World {
             }
             heat.cloud_shading = cloud_shading;
             heat.cloud_infrared = cloud_infrared;
-            heat.finite_rain_evaporation = processes.finite_rain_evaporation;
+            heat.finite_rain_evaporation =
+                processes.finite_rain_evaporation || processes.finite_snow_flight;
+            if processes.finite_snow_flight {
+                heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
+            }
             if regional_air {
                 let humidity = processes.regional_air_humidity_percent.unwrap_or(50);
                 heat.enable_regional_air(&state.water, humidity);
@@ -1604,6 +1619,11 @@ impl World {
                 cell.cloud_initial_m = cloud.liquid_m;
             }
         }
+        if let Some(transit) = self.heat().and_then(Heat::snow_in_transit_m) {
+            for (cell, &depth) in cells.iter_mut().zip(transit) {
+                cell.upper_snow_transit_initial_m = depth;
+            }
+        }
         for _ in 0..TICKS_PER_DAY {
             self.advance::<true, false>(&mut cells, &mut Vec::new());
         }
@@ -1628,6 +1648,11 @@ impl World {
         if let Some(clouds) = self.heat().and_then(Heat::clouds) {
             for (cell, cloud) in cells.iter_mut().zip(clouds) {
                 cell.cloud_final_m = cloud.liquid_m;
+            }
+        }
+        if let Some(transit) = self.heat().and_then(Heat::snow_in_transit_m) {
+            for (cell, &depth) in cells.iter_mut().zip(transit) {
+                cell.upper_snow_transit_final_m = depth;
             }
         }
         Some(cells)
@@ -2862,6 +2887,9 @@ fn total_inventory(state: &State) -> Water {
     }
     if let Some(clouds) = state.heat.as_ref().and_then(Heat::clouds) {
         total.depth += clouds.iter().map(|cloud| cloud.liquid_m).sum::<f64>();
+    }
+    if let Some(transit) = state.heat.as_ref().and_then(Heat::snow_in_transit_m) {
+        total.depth += transit.iter().sum::<f64>();
     }
     if let Some(air) = state.heat.as_ref().and_then(Heat::regional_air) {
         total.depth += air.water_inventory();

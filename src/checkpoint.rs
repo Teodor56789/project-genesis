@@ -65,6 +65,7 @@ const PAIRED_REPRODUCTION_FLAG: u64 = 1 << 28;
 const SOIL_RECHARGE_FLAG: u64 = 1 << 29;
 const SNOW_INSULATION_FLAG: u64 = 1 << 30;
 const FALLING_SNOW_FLAG: u64 = 1 << 31;
+const FINITE_SNOW_FLIGHT_FLAG: u64 = 1 << 32;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -413,6 +414,16 @@ fn encode(state: &State) -> Vec<u8> {
                     FALLING_SNOW_FLAG
                 } else {
                     0
+                }
+                | if state
+                    .heat
+                    .as_ref()
+                    .and_then(Heat::snow_in_transit_m)
+                    .is_some()
+                {
+                    FINITE_SNOW_FLIGHT_FLAG
+                } else {
+                    0
                 },
         );
         if custom_width {
@@ -631,6 +642,11 @@ fn encode(state: &State) -> Vec<u8> {
                 put_integer(&mut bytes, value.to_bits());
             }
         }
+        if let Some(snow) = heat.snow_in_transit_m() {
+            for &depth in snow {
+                put_integer(&mut bytes, depth.to_bits());
+            }
+        }
     }
     if let Some(ice) = &state.ice {
         for amount in [ice.frozen_m, ice.melted_m] {
@@ -840,6 +856,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let soil_recharge = flags & SOIL_RECHARGE_FLAG != 0;
     let snow_insulation = flags & SNOW_INSULATION_FLAG != 0;
     let falling_snow = flags & FALLING_SNOW_FLAG != 0;
+    let finite_snow_flight = flags & FINITE_SNOW_FLIGHT_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -869,7 +886,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | PAIRED_REPRODUCTION_FLAG
         | SOIL_RECHARGE_FLAG
         | SNOW_INSULATION_FLAG
-        | FALLING_SNOW_FLAG;
+        | FALLING_SNOW_FLAG
+        | FINITE_SNOW_FLIGHT_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -924,6 +942,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (snowpack && !thermal_condensation)
         || (snow_insulation && !snowpack)
         || (falling_snow && !(snowpack && warm_clouds))
+        || (finite_snow_flight && !(falling_snow && finite_rain_evaporation))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1373,6 +1392,15 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                         temperature_k,
                     },
                 })
+            } else {
+                None
+            },
+            snow_in_transit_m: if finite_snow_flight {
+                Some(
+                    (0..CELLS)
+                        .map(|_| finite_nonnegative(&mut input))
+                        .collect::<io::Result<Vec<_>>>()?,
+                )
             } else {
                 None
             },
@@ -2236,37 +2264,58 @@ mod tests {
     }
 
     #[test]
-    fn falling_snow_flags_require_both_upper_clouds_and_a_snowpack() {
+    fn snow_flight_flags_require_their_checkpoint_dependencies() {
         use crate::world::Processes;
 
-        for processes in [
-            Processes {
-                snowpack: true,
-                ..Processes::default()
-            },
-            Processes {
-                warm_clouds: true,
-                ..Processes::default()
-            },
+        for (processes, flag) in [
+            (
+                Processes {
+                    snowpack: true,
+                    ..Processes::default()
+                },
+                FALLING_SNOW_FLAG,
+            ),
+            (
+                Processes {
+                    warm_clouds: true,
+                    ..Processes::default()
+                },
+                FALLING_SNOW_FLAG,
+            ),
+            (
+                Processes {
+                    warm_clouds: true,
+                    snowpack: true,
+                    finite_rain_evaporation: true,
+                    ..Processes::default()
+                },
+                FINITE_SNOW_FLIGHT_FLAG,
+            ),
+            (
+                Processes {
+                    falling_snow: true,
+                    ..Processes::default()
+                },
+                FINITE_SNOW_FLIGHT_FLAG,
+            ),
         ] {
             let world = World::with_processes(42, false, processes);
             let mut bytes = encode(world.state());
             assert!(decode(&bytes).is_ok());
             let mut flag_bytes = &bytes[8..16];
-            let flags = integer(&mut flag_bytes).unwrap() | FALLING_SNOW_FLAG;
+            let flags = integer(&mut flag_bytes).unwrap() | flag;
             bytes[8..16].copy_from_slice(&flags.to_le_bytes());
             let checksum_start = bytes.len() - 8;
             let hash = checksum(&bytes[..checksum_start]);
             bytes[checksum_start..].copy_from_slice(&hash.to_le_bytes());
             let Err(error) = decode(&bytes) else {
-                panic!("falling snow requires upper clouds and a snowpack");
+                panic!("snow flight requires the other supported processes");
             };
             assert_eq!(error.to_string(), "unknown or truncated checkpoint header");
         }
     }
 
-    #[test]
-    fn falling_snow_checkpoint_replays_a_cold_cloud() {
+    fn controlled_cold_cloud(finite_snow_flight: bool) -> World {
         use crate::world::{Processes, index};
 
         let world = World::with_processes(
@@ -2274,6 +2323,7 @@ mod tests {
             false,
             Processes {
                 falling_snow: true,
+                finite_snow_flight,
                 background_temperature_offset_k: -28,
                 ..Processes::default()
             },
@@ -2283,8 +2333,12 @@ mod tests {
         let cloud_water = 0.02;
         controlled.heat.as_mut().unwrap().clouds.as_mut().unwrap()[cell].liquid_m += cloud_water;
         controlled.initial.depth += cloud_water;
+        World::from_state(controlled)
+    }
 
-        let mut continuous = World::from_state(controlled);
+    #[test]
+    fn falling_snow_checkpoint_replays_a_cold_cloud() {
+        let mut continuous = controlled_cold_cloud(false);
         for _ in 0..3 {
             continuous.step();
         }
@@ -2292,6 +2346,7 @@ mod tests {
         let mut resumed = decode(&saved).unwrap();
         assert_eq!(encode(resumed.state()), saved);
         assert!(resumed.snow().unwrap().falling_snow);
+        assert!(resumed.heat().unwrap().snow_in_transit_m().is_none());
 
         let budget = resumed.measure_day().unwrap();
         assert!(budget.iter().any(|cell| cell.upper_snow_at_ground_m > 0.0));
@@ -2301,6 +2356,50 @@ mod tests {
         let final_checkpoint = encode(resumed.state());
         assert_eq!(final_checkpoint, encode(continuous.state()));
         assert!(decode(&final_checkpoint).is_ok());
+    }
+
+    #[test]
+    fn finite_snow_flight_checkpoint_preserves_a_cohort_still_aloft() {
+        let mut continuous = controlled_cold_cloud(true);
+        continuous.step();
+        let transit = continuous.heat().unwrap().snow_in_transit_m().unwrap();
+        assert!(transit.iter().any(|&depth| depth > 0.0));
+
+        let saved = encode(continuous.state());
+        let mut resumed = decode(&saved).unwrap();
+        assert_eq!(
+            resumed.heat().unwrap().snow_in_transit_m().unwrap(),
+            transit
+        );
+        assert_eq!(encode(resumed.state()), saved);
+
+        let budget = resumed.measure_day().unwrap();
+        assert!(budget.iter().any(|cell| cell.upper_snow_at_ground_m > 0.0));
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        let final_checkpoint = encode(resumed.state());
+        assert_eq!(final_checkpoint, encode(continuous.state()));
+        assert!(decode(&final_checkpoint).is_ok());
+    }
+
+    #[test]
+    fn finite_snow_flight_checkpoint_rejects_invalid_transit_depth() {
+        let world = controlled_cold_cloud(true);
+        let mut malformed = world.state().clone();
+        for invalid_depth in [-0.001, f64::NAN] {
+            malformed
+                .heat
+                .as_mut()
+                .unwrap()
+                .snow_in_transit_m
+                .as_mut()
+                .unwrap()[0] = invalid_depth;
+            let Err(error) = decode(&encode(&malformed)) else {
+                panic!("checkpoint accepted an invalid depth of snow in transit");
+            };
+            assert_eq!(error.to_string(), "checkpoint contains an invalid quantity");
+        }
     }
 
     #[test]
@@ -2347,6 +2446,7 @@ mod tests {
             soil_recharge: true,
             snow_insulation: true,
             falling_snow: true,
+            finite_snow_flight: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
@@ -2379,6 +2479,7 @@ mod tests {
         assert!(restarted.soil_water().is_some());
         assert!(restarted.snow().unwrap().has_insulation());
         assert!(restarted.snow().unwrap().falling_snow);
+        assert!(restarted.heat().unwrap().snow_in_transit_m().is_some());
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());
             world.step();
