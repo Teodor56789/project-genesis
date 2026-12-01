@@ -14,6 +14,7 @@
 - Daily groundwater reports separate infiltration, bank exchange, lateral drainage, cave exchange, and vegetation transfers in a selected area.
 - Experimental `--soil-recharge` stores infiltration in shallow soil and delays its release into the aquifer. Water, salt, nutrients, dissolved gases, and carbonate solutes travel together. The inspector and native viewer expose the new store.
 - Experimental `--snow-insulation` reduces heat exchange between the modeled surface and the soil below it. The daily groundwater report shows snow gains and losses alongside recharge and subsoil temperature.
+- Experimental `--falling-snow` tracks snow formation, melting, and sublimation between clouds and the ground. Daily budgets report each transfer and how much snow reaches the surface.
 
 ## 1.0.0
 

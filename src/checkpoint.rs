@@ -64,6 +64,7 @@ const SNOWPACK_FLAG: u64 = 1 << 27;
 const PAIRED_REPRODUCTION_FLAG: u64 = 1 << 28;
 const SOIL_RECHARGE_FLAG: u64 = 1 << 29;
 const SNOW_INSULATION_FLAG: u64 = 1 << 30;
+const FALLING_SNOW_FLAG: u64 = 1 << 31;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -405,6 +406,11 @@ fn encode(state: &State) -> Vec<u8> {
                 }
                 | if state.snow.as_ref().is_some_and(Snow::has_insulation) {
                     SNOW_INSULATION_FLAG
+                } else {
+                    0
+                }
+                | if state.snow.as_ref().is_some_and(|snow| snow.falling_snow) {
+                    FALLING_SNOW_FLAG
                 } else {
                     0
                 },
@@ -833,6 +839,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let paired_reproduction = flags & PAIRED_REPRODUCTION_FLAG != 0;
     let soil_recharge = flags & SOIL_RECHARGE_FLAG != 0;
     let snow_insulation = flags & SNOW_INSULATION_FLAG != 0;
+    let falling_snow = flags & FALLING_SNOW_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -861,7 +868,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | SNOWPACK_FLAG
         | PAIRED_REPRODUCTION_FLAG
         | SOIL_RECHARGE_FLAG
-        | SNOW_INSULATION_FLAG;
+        | SNOW_INSULATION_FLAG
+        | FALLING_SNOW_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -915,6 +923,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || ((shared_channel_flow || custom_channel_width) && !inset_channels)
         || (snowpack && !thermal_condensation)
         || (snow_insulation && !snowpack)
+        || (falling_snow && !(snowpack && warm_clouds))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1402,6 +1411,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             fallen_m,
             melted_m,
             insulates: snow_insulation,
+            falling_snow,
         };
         if (snow.inventory() - fallen_m + melted_m).abs() > 1e-8 * (fallen_m + melted_m) {
             return Err(invalid("snowpack does not balance"));
@@ -2192,6 +2202,7 @@ mod tests {
         let bytes = encode(original.state());
         let mut restarted = decode(&bytes).unwrap();
         assert!(restarted.snow().unwrap().has_insulation());
+        assert!(!restarted.snow().unwrap().falling_snow);
         assert_eq!(encode(restarted.state()), bytes);
         for _ in 0..23 {
             original.step();
@@ -2222,6 +2233,74 @@ mod tests {
                 .all(|error| error.depth.abs() < 1e-11 && error.salt.abs() < 1e-8)
         );
         assert!(decode(&encode(warmed.state())).is_ok());
+    }
+
+    #[test]
+    fn falling_snow_flags_require_both_upper_clouds_and_a_snowpack() {
+        use crate::world::Processes;
+
+        for processes in [
+            Processes {
+                snowpack: true,
+                ..Processes::default()
+            },
+            Processes {
+                warm_clouds: true,
+                ..Processes::default()
+            },
+        ] {
+            let world = World::with_processes(42, false, processes);
+            let mut bytes = encode(world.state());
+            assert!(decode(&bytes).is_ok());
+            let mut flag_bytes = &bytes[8..16];
+            let flags = integer(&mut flag_bytes).unwrap() | FALLING_SNOW_FLAG;
+            bytes[8..16].copy_from_slice(&flags.to_le_bytes());
+            let checksum_start = bytes.len() - 8;
+            let hash = checksum(&bytes[..checksum_start]);
+            bytes[checksum_start..].copy_from_slice(&hash.to_le_bytes());
+            let Err(error) = decode(&bytes) else {
+                panic!("falling snow requires upper clouds and a snowpack");
+            };
+            assert_eq!(error.to_string(), "unknown or truncated checkpoint header");
+        }
+    }
+
+    #[test]
+    fn falling_snow_checkpoint_replays_a_cold_cloud() {
+        use crate::world::{Processes, index};
+
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                falling_snow: true,
+                background_temperature_offset_k: -28,
+                ..Processes::default()
+            },
+        );
+        let mut controlled = world.state().clone();
+        let cell = index(5, 20);
+        let cloud_water = 0.02;
+        controlled.heat.as_mut().unwrap().clouds.as_mut().unwrap()[cell].liquid_m += cloud_water;
+        controlled.initial.depth += cloud_water;
+
+        let mut continuous = World::from_state(controlled);
+        for _ in 0..3 {
+            continuous.step();
+        }
+        let saved = encode(continuous.state());
+        let mut resumed = decode(&saved).unwrap();
+        assert_eq!(encode(resumed.state()), saved);
+        assert!(resumed.snow().unwrap().falling_snow);
+
+        let budget = resumed.measure_day().unwrap();
+        assert!(budget.iter().any(|cell| cell.upper_snow_at_ground_m > 0.0));
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        let final_checkpoint = encode(resumed.state());
+        assert_eq!(final_checkpoint, encode(continuous.state()));
+        assert!(decode(&final_checkpoint).is_ok());
     }
 
     #[test]
@@ -2267,6 +2346,7 @@ mod tests {
             paired_reproduction: true,
             soil_recharge: true,
             snow_insulation: true,
+            falling_snow: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
@@ -2298,6 +2378,7 @@ mod tests {
         assert!(restarted.landslides().is_some());
         assert!(restarted.soil_water().is_some());
         assert!(restarted.snow().unwrap().has_insulation());
+        assert!(restarted.snow().unwrap().falling_snow);
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());
             world.step();

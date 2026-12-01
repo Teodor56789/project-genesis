@@ -5,10 +5,17 @@ use crate::ice_phase::FUSION_J_KG;
 use crate::soil_heat::SnowInsulation;
 use crate::world::CELLS;
 
-const FREEZING_K: f64 = 273.15;
-const FUSION_J_M3: f64 = 1_000.0 * FUSION_J_KG;
+pub(crate) const FREEZING_K: f64 = 273.15;
+pub(crate) const FUSION_J_M3: f64 = 1_000.0 * FUSION_J_KG;
 const PACK_DENSITY_KG_M3: f64 = 250.0;
 const PACK_CONDUCTIVITY_W_M_K: f64 = 0.15;
+
+pub(crate) fn freeze_precipitation(liquid_m: f64, air_k: &mut f64) -> f64 {
+    let cold_content = (FREEZING_K - *air_k).max(0.0) * AIR_CAPACITY;
+    let frozen = liquid_m.min(cold_content / FUSION_J_M3);
+    *air_k += frozen * FUSION_J_M3 / AIR_CAPACITY;
+    frozen
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snow {
@@ -16,6 +23,7 @@ pub struct Snow {
     pub fallen_m: f64,
     pub melted_m: f64,
     pub(crate) insulates: bool,
+    pub(crate) falling_snow: bool,
 }
 
 impl Snow {
@@ -25,6 +33,7 @@ impl Snow {
             fallen_m: 0.0,
             melted_m: 0.0,
             insulates: false,
+            falling_snow: false,
         }
     }
 
@@ -49,6 +58,10 @@ impl Snow {
         self.insulates
     }
 
+    pub fn has_falling_snow(&self) -> bool {
+        self.falling_snow
+    }
+
     pub(crate) fn insulation(&self, cell: usize) -> Option<SnowInsulation> {
         let cover = self.cover(cell);
         (self.insulates && cover > 0.0).then(|| {
@@ -63,12 +76,14 @@ impl Snow {
     /// Partition precipitation arriving at ground level. When the lower-air
     /// column warms to freezing, any remaining precipitation stays liquid.
     pub(crate) fn deposit(&mut self, cell: usize, precipitation: f64, air_k: &mut f64) -> f64 {
-        let cooling = (FREEZING_K - *air_k).max(0.0) * AIR_CAPACITY;
-        let solid = precipitation.min(cooling / FUSION_J_M3);
-        self.depth_m[cell] += solid;
-        self.fallen_m += solid;
-        *air_k += solid * FUSION_J_M3 / AIR_CAPACITY;
+        let solid = freeze_precipitation(precipitation, air_k);
+        self.receive_solid(cell, solid);
         solid
+    }
+
+    pub(crate) fn receive_solid(&mut self, cell: usize, depth_m: f64) {
+        self.depth_m[cell] += depth_m;
+        self.fallen_m += depth_m;
     }
 
     /// Melt consumes surface sensible heat before water enters the liquid stores.

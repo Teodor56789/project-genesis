@@ -163,6 +163,10 @@ pub struct CellBudget {
     pub regional_sensible_j_m2: f64,
     pub upper_rain_m: f64,
     pub upper_rain_evaporated_m: f64,
+    pub upper_snow_formed_m: f64,
+    pub upper_snow_melted_m: f64,
+    pub upper_snow_sublimated_m: f64,
+    pub upper_snow_at_ground_m: f64,
     pub routed_sensible_heat_j_m2: f64,
     pub routed_dry_gas_mol_m2: crate::atmosphere::Gases,
     pub wind_vertical_vapor_m: f64,
@@ -207,7 +211,7 @@ impl CellBudget {
         expected[AIR].add(self.evaporation);
         expected[AIR].remove(self.rain);
         expected[AIR].depth += self.transpiration_depth;
-        // Surface rain includes only the part of upper precipitation that reached the ground.
+        // The ground precipitation budget includes rain and snow that survived the fall.
         expected[AIR].depth += self.upper_rain_m - self.upper_exchange_m;
 
         let mut error = self.final_water;
@@ -616,6 +620,7 @@ pub struct Processes {
     pub ice: bool,
     pub snowpack: bool,
     pub snow_insulation: bool,
+    pub falling_snow: bool,
     pub soil_recharge: bool,
     pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
@@ -929,7 +934,7 @@ impl World {
             processes.regional_air || processes.regional_air_humidity_percent.is_some();
         let cloud_infrared = processes.cloud_infrared || regional_air;
         let cloud_shading = processes.cloud_shading || cloud_infrared;
-        let warm_clouds = processes.warm_clouds || cloud_shading;
+        let warm_clouds = processes.warm_clouds || cloud_shading || processes.falling_snow;
         let air_circulation = processes.air_circulation || warm_clouds;
         let rain_recycling =
             processes.rain_recycling || air_circulation || processes.finite_rain_evaporation;
@@ -1010,11 +1015,14 @@ impl World {
                 air
             }),
             ice: processes.ice.then(Ice::found),
-            snow: (processes.snowpack || processes.snow_insulation).then(|| {
-                let mut snow = Snow::found();
-                snow.insulates = processes.snow_insulation;
-                snow
-            }),
+            snow: (processes.snowpack || processes.snow_insulation || processes.falling_snow).then(
+                || {
+                    let mut snow = Snow::found();
+                    snow.insulates = processes.snow_insulation;
+                    snow.falling_snow = processes.falling_snow;
+                    snow
+                },
+            ),
             soil_water: processes
                 .soil_recharge
                 .then(crate::soil_water::SoilWater::found),

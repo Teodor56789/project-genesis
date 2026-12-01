@@ -68,6 +68,7 @@ Run options
   --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
   --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
   --snow-insulation     Slow heat exchange through ground snow cover (new/bench)
+  --falling-snow        Form, melt and sublimate snow before it reaches the ground (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
@@ -358,6 +359,10 @@ impl Options {
                 options.processes.snow_insulation = true;
                 continue;
             }
+            if name == "--falling-snow" && mode != "resume" {
+                options.processes.falling_snow = true;
+                continue;
+            }
             if name == "--soil-recharge" && mode != "resume" {
                 options.processes.soil_recharge = true;
                 continue;
@@ -478,13 +483,14 @@ impl Options {
                 && !options.processes.air_gas_transport
                 && !options.processes.air_circulation
                 && !options.processes.warm_clouds
+                && !options.processes.falling_snow
                 && !options.processes.cloud_shading
                 && !options.processes.cloud_infrared
                 && !options.processes.regional_air
                 && options.processes.regional_air_humidity_percent.is_none()
             {
                 return Err(usage(
-                    "founding air settings require --atmosphere, --greenhouse, --volcanism, --lava-flow, --karst, --vegetation, --root-stability, --air-gas-transport, --air-circulation, --warm-clouds, --cloud-shading, --cloud-infrared, or --regional-air",
+                    "founding air settings require --atmosphere, --greenhouse, --volcanism, --lava-flow, --karst, --vegetation, --root-stability, --air-gas-transport, --air-circulation, --warm-clouds, --falling-snow, --cloud-shading, --cloud-infrared, or --regional-air",
                 ));
             }
             let founding = FoundingAir::new(
