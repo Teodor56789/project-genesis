@@ -252,6 +252,19 @@ In the seed-0 seasonal watershed at day 125, cumulative erosion was 1,144 m³ wi
 
 A controlled three-cell basin test confirmed that deposition can block the outlet and retain upstream water. Long-run watershed results so far measure gradual elevation changes, with no naturally formed lake or channel switch observed in those runs.
 
+### Experimental shallow soil recharge
+
+Use **--soil-recharge** at founding to hold surface infiltration in an unsaturated soil store. The store covers the upper 0.6 m of soil, with a water capacity of 12% of the portion above the water table. Saturated aquifer cells still use direct hydraulic exchange with the surface. Soil water drains before new infiltration each tick. The drainage rate rises with soil saturation and local permeability. If a rising water table reduces the available space, some soil water moves into groundwater and any remaining excess returns to the surface.
+
+The soil starts empty and carries the salt, nutrients, dissolved gases, and carbonate solutes in each parcel. This is a one-layer experiment with provisional parameters. Roots still use the groundwater model. Evaporation within the unsaturated soil, frozen soil, deeper layers, and calibration across terrains are future work. [USGS unsaturated-zone flow reference](https://pubs.usgs.gov/publication/tm6A19)
+
+```powershell
+& $engine new runs\soil-recharge.genesis --soil-recharge --tributary-terrain --bank-storage --seed 73 --ticks 960
+& $engine inspect runs\soil-recharge.genesis --ground-series 7 8 12 12 17 | Set-Content runs\soil-recharge.csv
+```
+
+In the groundwater report, `infiltration` counts water received by the aquifer, including `soil_recharge`. The latter also appears in the soil budget for reconciling its own inventory. `soil_capture` counts entry from the surface, and `soil_overflow` counts water returned there. Snapshot CSVs and the native viewer show the current soil inventory separately from the water table. Soil recharge saves require a reader that supports the new store.
+
 ### Optional nutrient cycle
 
 Create a separate world with **--nutrients** to try dissolved uptake, tissue storage and recycling. Nutrient rides with liquid water, stays behind during evaporation, and enters wet cells from decomposing detritus. Organisms need enough energy and stored nutrient to divide. Each offspring receives a share of the parent's material. Death returns the organism's remaining nutrient to detritus where it dies.

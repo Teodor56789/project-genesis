@@ -20,6 +20,7 @@ Today the watershed includes elevation, water depth, river, freshwater lake, sal
 - [x] Let high channel water recharge an exposed bank. Verify that recharge raises the groundwater head, that some water and dissolved material return after drawdown, and that checkpoint replay preserves the exchange.
 - [x] Add daily watershed inspection for rain, groundwater head, wet cells, surface water and salt, and transfers across exposed banks. Verify the regional totals against the cell budgets.
 - [x] Close daily groundwater budgets over selected cells with separate lateral, bank, cave, and vegetation terms. Track how much cloud precipitation evaporates before reaching the surface. Verify a controlled rain pulse and lateral drainage.
+- [x] Prototype delayed recharge through a shallow unsaturated soil store. Test the storm response, solute transport, rising water-table displacement and split checkpoint replay.
 - [x] Locate daily bank seepage and recharge by cell and reconcile both sides of each transfer across terrain seeds.
 - [x] Measure daily discharge across surface channel sections. Record both directions of flow and the salt they carry. Verify opposing flows, section totals, and replay without changing the checkpoint.
 - [x] Report cave-spring discharge and backflow separately from surface river flow. Verify transfer direction, dissolved material, interval totals, and read-only replay.

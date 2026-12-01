@@ -119,6 +119,11 @@ pub struct CellBudget {
     pub rain: Water,
     pub evaporation: Water,
     pub infiltration: Water,
+    pub soil_initial: Water,
+    pub soil_final: Water,
+    pub soil_capture: Water,
+    pub soil_recharge: Water,
+    pub soil_overflow: Water,
     pub seepage: Water,
     pub bank_seepage_in: Water,
     pub bank_seepage_out: Water,
@@ -164,6 +169,15 @@ pub struct CellBudget {
 }
 
 impl CellBudget {
+    pub fn soil_balance_error(&self) -> Water {
+        let mut balance = self.soil_final;
+        balance.remove(self.soil_initial);
+        balance.remove(self.soil_capture);
+        balance.add(self.soil_recharge);
+        balance.add(self.soil_overflow);
+        balance
+    }
+
     /// Groundwater gained across adjacent aquifer faces, including solute mixing.
     pub fn lateral_ground_exchange(&self) -> Water {
         let mut exchange = self.routed[GROUND];
@@ -180,6 +194,9 @@ impl CellBudget {
         expected[SURFACE].add(self.seepage);
         expected[SURFACE].remove(self.evaporation);
         expected[SURFACE].remove(self.infiltration);
+        expected[SURFACE].add(self.soil_recharge);
+        expected[SURFACE].remove(self.soil_capture);
+        expected[SURFACE].add(self.soil_overflow);
         expected[SURFACE].nutrient += self.biological_nutrient;
         expected[SURFACE].add(self.offshore_exchange);
         expected[SURFACE].depth -= self.frozen_surface_m;
@@ -278,7 +295,7 @@ impl Tile {
         (storage / YIELD).clamp(0.0, self.aquifer_thickness_m)
     }
 
-    fn storage_for_ground_head(self, head: f64) -> f64 {
+    pub(crate) fn storage_for_ground_head(self, head: f64) -> f64 {
         ((head - self.bed + self.aquifer_thickness_m).clamp(0.0, self.aquifer_thickness_m) * YIELD)
             + (head - self.bed).max(0.0) * 0.10
     }
@@ -545,6 +562,7 @@ pub struct State {
     pub(crate) air_motion: Option<AirMotion>,
     pub(crate) ice: Option<Ice>,
     pub(crate) snow: Option<Snow>,
+    pub(crate) soil_water: Option<crate::soil_water::SoilWater>,
     pub(crate) paired_reproduction: bool,
     pub(crate) greenhouse: bool,
     pub(crate) weather: bool,
@@ -597,6 +615,7 @@ pub struct Processes {
     pub regional_air_humidity_percent: Option<u8>,
     pub ice: bool,
     pub snowpack: bool,
+    pub soil_recharge: bool,
     pub paired_reproduction: bool,
     /// Shift the founding temperature and deep thermal boundary by up to 40 K.
     pub background_temperature_offset_k: i8,
@@ -989,6 +1008,9 @@ impl World {
             }),
             ice: processes.ice.then(Ice::found),
             snow: processes.snowpack.then(Snow::found),
+            soil_water: processes
+                .soil_recharge
+                .then(crate::soil_water::SoilWater::found),
             paired_reproduction: processes.paired_reproduction,
             greenhouse: processes.greenhouse,
             weather: processes.weather && !air_momentum,
@@ -1503,6 +1525,25 @@ impl World {
                 *total += offshore;
             }
         }
+        if let Some(soil) = self.soil_water() {
+            for (total, dissolved) in inventory.iter_mut().zip(soil.gas_inventory()) {
+                *total += dissolved;
+            }
+        }
+        Some(inventory)
+    }
+
+    pub fn soil_water(&self) -> Option<&crate::soil_water::SoilWater> {
+        self.state.soil_water.as_ref()
+    }
+
+    pub fn mineral_solute_inventory(&self) -> Option<crate::karst::Solutes> {
+        let mut inventory = self.karst()?.solute_inventory();
+        if let Some(soil) = self.soil_water() {
+            for (total, dissolved) in inventory.iter_mut().zip(soil.mineral_inventory()) {
+                *total += dissolved;
+            }
+        }
         Some(inventory)
     }
 
@@ -1528,6 +1569,11 @@ impl World {
                 ..CellBudget::default()
             })
             .collect();
+        if let Some(soil) = self.soil_water() {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                cell.soil_initial = soil.water(i);
+            }
+        }
         if let Some(snow) = self.snow() {
             for (i, cell) in cells.iter_mut().enumerate() {
                 cell.snow_initial_m = snow.depth(i);
@@ -1548,6 +1594,11 @@ impl World {
         }
         for (cell, &water) in cells.iter_mut().zip(&self.state.water) {
             cell.final_water = water;
+        }
+        if let Some(soil) = self.soil_water() {
+            for (i, cell) in cells.iter_mut().enumerate() {
+                cell.soil_final = soil.water(i);
+            }
         }
         if let Some(snow) = self.snow() {
             for (i, cell) in cells.iter_mut().enumerate() {
@@ -2035,6 +2086,21 @@ impl World {
                 }
             }
 
+            if let Some(soil) = &mut self.state.soil_water {
+                let gases = self
+                    .state
+                    .atmosphere
+                    .as_mut()
+                    .map(|air| &mut air.cells[i].dissolved);
+                let minerals = self.state.karst.as_mut().map(|karst| &mut karst.liquid[i]);
+                let released = soil.cells[i].drain(*tile, layers, gases, minerals);
+                self.state.flux[Flux::Infiltration as usize].add(released.recharge);
+                if RECORD {
+                    budget[i].infiltration.add(released.recharge);
+                    budget[i].soil_recharge.add(released.recharge);
+                    budget[i].soil_overflow.add(released.overflow);
+                }
+            }
             let surface_head = tile.bed + tile.surface_depth(layers[SURFACE].depth);
             let ground_head = tile.ground_head(layers[GROUND].depth);
             let gradient = surface_head - ground_head;
@@ -2042,6 +2108,32 @@ impl World {
             if gradient >= 0.0 {
                 let depth = (tile.permeability * gradient * exchange_area)
                     .min(layers[SURFACE].depth * 0.20);
+                if let Some(soil) = &mut self.state.soil_water {
+                    let capacity = crate::soil_water::SoilCell::capacity(*tile, layers[GROUND]);
+                    if capacity > 0.0 {
+                        let gases = self
+                            .state
+                            .atmosphere
+                            .as_mut()
+                            .map(|air| &mut air.cells[i].dissolved[SURFACE]);
+                        let minerals = self
+                            .state
+                            .karst
+                            .as_mut()
+                            .map(|karst| &mut karst.liquid[i][SURFACE]);
+                        let captured = soil.cells[i].capture(
+                            depth,
+                            capacity,
+                            &mut layers[SURFACE],
+                            gases,
+                            minerals,
+                        );
+                        if RECORD {
+                            budget[i].soil_capture.add(captured);
+                        }
+                        continue;
+                    }
+                }
                 let parcel = transfer_vertical(
                     layers,
                     SURFACE,
@@ -2741,6 +2833,9 @@ fn total_inventory(state: &State) -> Water {
     }
     if let Some(snow) = &state.snow {
         total.depth += snow.inventory();
+    }
+    if let Some(soil) = &state.soil_water {
+        total.add(soil.inventory());
     }
     if let Some(upper) = state.heat.as_ref().and_then(Heat::upper_vapor_m) {
         total.depth += upper.iter().sum::<f64>();
@@ -3635,16 +3730,58 @@ mod tests {
     }
 
     #[test]
+    fn a_thaw_reaches_the_aquifer_through_unsaturated_soil() {
+        let mut world = World::with_processes(
+            42,
+            false,
+            Processes {
+                soil_recharge: true,
+                snowpack: true,
+                ..Processes::default()
+            },
+        );
+        world.links.clear();
+        let site = index(5, 5);
+        let tile = world.terrain[site];
+        world.state.water[site] = [Water::default(); 4];
+        world.state.water[site][GROUND].depth = tile.storage_for_ground_head(tile.bed - 4.0);
+        let snow = world.state.snow.as_mut().unwrap();
+        snow.depth_m[site] = 0.02;
+        snow.fallen_m = 0.02;
+        let heat = world.state.heat.as_mut().unwrap();
+        heat.columns[site].soil.temperatures_k = [285.0; 4];
+        heat.initial_j_m2 = heat.inventory(&world.state.water) + snow.latent_adjustment_j_m2();
+        let starting_water = world.inventory().depth;
+
+        let mut first = vec![CellBudget::default(); CELLS];
+        world.advance::<true, false>(&mut first, &mut Vec::new());
+        assert!(first[site].snowmelt_m > 0.0);
+        assert_eq!(world.water()[site][SURFACE].depth, first[site].snowmelt_m);
+        assert_eq!(world.soil_water().unwrap().water(site), Water::default());
+
+        let thaw = &world.measure_day().unwrap()[site];
+        assert!(thaw.soil_capture.depth > 0.0);
+        assert!(thaw.soil_recharge.depth > 0.0);
+        assert!(thaw.final_water[GROUND].depth > thaw.initial[GROUND].depth);
+        assert!(thaw.soil_balance_error().depth.abs() < 1e-12);
+        assert!((world.inventory().depth - starting_water).abs() < 1e-8);
+        let heat = world.heat().unwrap();
+        let energy_error = world.heat_inventory().unwrap() - heat.initial_j_m2 - heat.external_j_m2;
+        assert!(energy_error.abs() < 1e-8 * heat.initial_j_m2);
+    }
+
+    #[test]
     fn a_local_rain_pulse_recharges_and_drains_across_an_aquifer_face() {
         let wet_cell = index(5, 5);
         let receiver = index(6, 5);
-        let setup = |extra_vapor| {
+        let setup = |extra_vapor, soil_recharge| {
             let mut world = World::with_processes(
                 42,
                 false,
                 Processes {
                     unconfined_groundwater: true,
                     nutrients: true,
+                    soil_recharge,
                     ..Processes::default()
                 },
             );
@@ -3671,8 +3808,8 @@ mod tests {
             world.state.water[wet_cell][AIR].depth += extra_vapor;
             world
         };
-        let mut wet = setup(0.08);
-        let mut dry = setup(0.0);
+        let mut wet = setup(0.08, false);
+        let mut dry = setup(0.0, false);
         let wet_budget = wet.measure_day().unwrap();
         let dry_budget = dry.measure_day().unwrap();
         let rain = &wet_budget[wet_cell];
@@ -3696,6 +3833,31 @@ mod tests {
         assert_eq!(donor.depth, -recipient.depth);
         assert_eq!(donor.salt, -recipient.salt);
         assert_eq!(donor.nutrient, -recipient.nutrient);
+
+        let mut delayed = setup(0.08, true);
+        let mut first_tick = vec![CellBudget::default(); CELLS];
+        delayed.advance::<true, false>(&mut first_tick, &mut Vec::new());
+        assert!(first_tick[wet_cell].soil_capture.depth > 0.0);
+        assert_eq!(first_tick[wet_cell].infiltration, Water::default());
+        assert_eq!(
+            first_tick[receiver].lateral_ground_exchange(),
+            Water::default()
+        );
+        let later = delayed.measure_day().unwrap();
+        let rain = &later[wet_cell];
+        assert!(rain.soil_recharge.depth > 0.0);
+        assert!(rain.soil_recharge.salt > 0.0);
+        assert!(rain.soil_recharge.nutrient > 0.0);
+        assert!(later[receiver].lateral_ground_exchange().depth > 0.0);
+        for error in rain
+            .balance_error()
+            .into_iter()
+            .chain([rain.soil_balance_error()])
+        {
+            assert!(error.depth.abs() < 1e-12);
+            assert!(error.salt.abs() < 1e-12);
+            assert!(error.nutrient.abs() < 1e-12);
+        }
     }
 
     #[test]

@@ -645,7 +645,8 @@ pub fn describe(world: &World) {
         }
         if let Some(karst) = world.karst() {
             expected[2] += karst.initial_calcite_mol_m2;
-            inventory[2] += karst.carbon_stock();
+            let [carbon, _, _] = world.mineral_solute_inventory().expect("karst solution");
+            inventory[2] += karst.wall_stock() + carbon;
         }
         println!("Atmosphere (dry mole fractions)");
         for (gas, name) in GAS_NAMES.iter().enumerate() {
@@ -740,8 +741,17 @@ pub fn describe(world: &World) {
             snow.melted_m * area
         );
     }
-    if let Some(karst) = world.karst() {
-        let [carbon, calcium, _] = karst.solute_inventory();
+    if let Some(soil) = world.soil_water() {
+        let water = soil.inventory();
+        println!(
+            "Unsaturated soil | stored {:.6} m³ water | {:.6} kg salt | {:.6} kg nutrient",
+            water.depth * area,
+            water.salt * area,
+            water.nutrient * area,
+        );
+    }
+    if let Some((karst, [carbon, calcium, _])) = world.karst().zip(world.mineral_solute_inventory())
+    {
         println!(
             "Karst | dissolved {:.3} mol calcite | precipitated {:.3} mol | aqueous carbonate carbon {:.3} mol | aqueous calcium {:.3} mol",
             karst.dissolved_mol_m2 * area,
@@ -907,6 +917,13 @@ fn csv(world: &World) -> io::Result<()> {
     let paired = world.has_paired_reproduction();
     if paired {
         write!(out, ",other_parent,pair_drive")?;
+    }
+    let soil = world.soil_water();
+    if soil.is_some() {
+        write!(
+            out,
+            ",soil_water_equivalent_m,soil_salt_kg_m2,soil_nutrient_kg_m2"
+        )?;
     }
     writeln!(out)?;
     let mut by_cell = [None; WIDTH * HEIGHT];
@@ -1136,6 +1153,14 @@ fn csv(world: &World) -> io::Result<()> {
             } else {
                 write!(out, ",,")?;
             }
+        }
+        if let Some(soil) = soil {
+            let water = soil.water(i);
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e}",
+                water.depth, water.salt, water.nutrient
+            )?;
         }
         writeln!(out)?;
     }
@@ -1532,14 +1557,24 @@ fn bank_series_csv(world: World, days: u64) -> io::Result<()> {
     })
 }
 
+type BudgetTerm = (&'static str, fn(&CellBudget) -> Water);
+
+const SOIL_BUDGET_TERMS: [BudgetTerm; 6] = [
+    ("soil_initial", |cell| cell.soil_initial),
+    ("soil_final", |cell| cell.soil_final),
+    ("soil_capture", |cell| cell.soil_capture),
+    ("soil_recharge", |cell| cell.soil_recharge),
+    ("soil_overflow", |cell| cell.soil_overflow),
+    ("soil_balance_error", CellBudget::soil_balance_error),
+];
+
 fn ground_series_csv(
     world: World,
     days: u64,
     x: RangeInclusive<usize>,
     y: RangeInclusive<usize>,
 ) -> io::Result<()> {
-    type GroundTerm = (&'static str, fn(&CellBudget) -> Water);
-    let terms: [GroundTerm; 11] = [
+    let mut terms: Vec<BudgetTerm> = vec![
         ("initial_ground", |cell| cell.initial[GROUND]),
         ("final_ground", |cell| cell.final_water[GROUND]),
         ("infiltration", |cell| cell.infiltration),
@@ -1554,17 +1589,20 @@ fn ground_series_csv(
         }),
         ("ground_balance_error", |cell| cell.balance_error()[GROUND]),
     ];
+    if world.soil_water().is_some() {
+        terms.extend(SOIL_BUDGET_TERMS);
+    }
     let mut header = String::from(
         "start_tick,end_tick,min_x,min_y,max_x,max_y,cells,final_mean_ground_head_m,ground_rain_m3,cloud_precipitation_m3,falling_rain_evaporation_m3,surface_evaporation_m3",
     );
-    for (name, _) in terms {
+    for (name, _) in &terms {
         header.push_str(&format!(",{name}_m3,{name}_salt_kg,{name}_nutrient_kg"));
     }
 
     let cells = x.clone().count() * y.clone().count();
     let area = CELL_METRES.powi(2);
     replay_days(world, days, &header, |out, start, world, budget| {
-        let mut totals = terms.map(|_| Water::default());
+        let mut totals = vec![Water::default(); terms.len()];
         let mut ground_head = 0.0;
         let [
             mut rain,
@@ -1581,7 +1619,7 @@ fn ground_series_csv(
                 cloud_rain += cell.upper_rain_m;
                 rain_evaporation += cell.upper_rain_evaporated_m;
                 surface_evaporation += cell.evaporation.depth;
-                for (total, (_, read)) in totals.iter_mut().zip(terms) {
+                for (total, (_, read)) in totals.iter_mut().zip(&terms) {
                     let parcel = read(cell);
                     total.depth += parcel.depth;
                     total.salt += parcel.salt;
@@ -1796,6 +1834,7 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     let tides = world.offshore().is_some();
     let ice = world.ice().is_some();
     let snow = world.snow().is_some();
+    let soil = world.soil_water().is_some();
     let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
     let clouds = world.heat().and_then(|heat| heat.clouds()).is_some();
     let cloud_shading = world.heat().is_some_and(|heat| heat.has_cloud_shading());
@@ -1849,6 +1888,11 @@ fn budget_csv(mut world: World) -> io::Result<()> {
             out,
             ",snow_initial_m3,snow_final_m3,snowfall_m3,snowmelt_m3,snow_balance_error_m3"
         )?;
+    }
+    if soil {
+        for (name, _) in SOIL_BUDGET_TERMS {
+            write!(out, ",{name}_m3,{name}_salt_kg,{name}_nutrient_kg")?;
+        }
     }
     if upper {
         write!(
@@ -1964,6 +2008,18 @@ fn budget_csv(mut world: World) -> io::Result<()> {
                 cell.snow_balance_error_m(),
             ] {
                 write!(out, ",{:.12e}", value * area)?;
+            }
+        }
+        if soil {
+            for (_, read) in SOIL_BUDGET_TERMS {
+                let parcel = read(cell);
+                write!(
+                    out,
+                    ",{:.12e},{:.12e},{:.12e}",
+                    parcel.depth * area,
+                    parcel.salt * area,
+                    parcel.nutrient * area,
+                )?;
             }
         }
         if upper {

@@ -67,6 +67,7 @@ Run options
   --inset-channels       Use narrow upstream channel storage and flow (new/bench)
   --channel-width-m N   Set upstream inset channel width from 1 to 100 m (new/bench)
   --snowpack            Accumulate and melt snow from cold precipitation (new/bench)
+  --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
@@ -350,6 +351,10 @@ impl Options {
             }
             if name == "--snowpack" && mode != "resume" {
                 options.processes.snowpack = true;
+                continue;
+            }
+            if name == "--soil-recharge" && mode != "resume" {
+                options.processes.soil_recharge = true;
                 continue;
             }
             if name == "--paired-reproduction" && mode != "resume" {

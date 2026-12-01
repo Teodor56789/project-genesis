@@ -19,6 +19,7 @@ pub mod offshore;
 pub mod slope;
 pub mod snow;
 pub mod soil_heat;
+pub mod soil_water;
 pub mod solar;
 pub mod volcanism;
 pub mod world;

@@ -20,6 +20,7 @@ use crate::offshore::Offshore;
 use crate::slope::Landslides;
 use crate::snow::Snow;
 use crate::soil_heat::Soil;
+use crate::soil_water::{SoilCell, SoilWater};
 use crate::volcanism::Volcanism;
 use crate::world::{
     AIR, CAVE, CELLS, FLUX_NAMES, Genome, InsetChannelWidth, NUTRIENT_CAPACITY, Organism,
@@ -61,6 +62,7 @@ const SHARED_CHANNEL_FLOW_FLAG: u64 = 1 << 25;
 const CHANNEL_WIDTH_FLAG: u64 = 1 << 26;
 const SNOWPACK_FLAG: u64 = 1 << 27;
 const PAIRED_REPRODUCTION_FLAG: u64 = 1 << 28;
+const SOIL_RECHARGE_FLAG: u64 = 1 << 29;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -275,6 +277,7 @@ fn encode(state: &State) -> Vec<u8> {
         || plant_dispersal
         || state.inset_channels
         || state.paired_reproduction
+        || state.soil_water.is_some()
     {
         let finite_rain = state
             .heat
@@ -391,6 +394,11 @@ fn encode(state: &State) -> Vec<u8> {
                 }
                 | if state.paired_reproduction {
                     PAIRED_REPRODUCTION_FLAG
+                } else {
+                    0
+                }
+                | if state.soil_water.is_some() {
+                    SOIL_RECHARGE_FLAG
                 } else {
                     0
                 },
@@ -628,6 +636,17 @@ fn encode(state: &State) -> Vec<u8> {
             put_integer(&mut bytes, amount.to_bits());
         }
     }
+    if let Some(soil) = &state.soil_water {
+        for cell in &soil.cells {
+            put_water(&mut bytes, cell.water, nutrients);
+            if atmosphere {
+                put_gases(&mut bytes, cell.gases);
+            }
+            if state.karst.is_some() {
+                put_gases(&mut bytes, cell.minerals);
+            }
+        }
+    }
     if let Some(karst) = &state.karst {
         for value in [
             karst.initial_calcite_mol_m2,
@@ -806,6 +825,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let custom_channel_width = flags & CHANNEL_WIDTH_FLAG != 0;
     let snowpack = flags & SNOWPACK_FLAG != 0;
     let paired_reproduction = flags & PAIRED_REPRODUCTION_FLAG != 0;
+    let soil_recharge = flags & SOIL_RECHARGE_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -832,7 +852,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | SHARED_CHANNEL_FLOW_FLAG
         | CHANNEL_WIDTH_FLAG
         | SNOWPACK_FLAG
-        | PAIRED_REPRODUCTION_FLAG;
+        | PAIRED_REPRODUCTION_FLAG
+        | SOIL_RECHARGE_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -881,7 +902,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 || graded_sediment
                 || plant_dispersal
                 || inset_channels
-                || paired_reproduction)))
+                || paired_reproduction
+                || soil_recharge)))
         || ((shared_channel_flow || custom_channel_width) && !inset_channels)
         || (snowpack && !thermal_condensation)
         || (graded_sediment && !geology)
@@ -1386,6 +1408,38 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             return Err(invalid("heat inventory does not balance"));
         }
     }
+    let soil_water = if soil_recharge {
+        let mut cells = Vec::with_capacity(CELLS);
+        for _ in 0..CELLS {
+            let parcel = water(&mut input, nutrients)?;
+            let gases = if atmosphere.is_some() {
+                read_gases(&mut input)?
+            } else {
+                [0.0; 3]
+            };
+            let minerals = if karst_enabled {
+                read_carbonate_solutes(&mut input)?
+            } else {
+                [0.0; 3]
+            };
+            if !SoilCell::valid_water(parcel)
+                || (parcel.depth == 0.0 && (gases != [0.0; 3] || minerals != [0.0; 3]))
+            {
+                return Err(invalid("invalid unsaturated soil inventory"));
+            }
+            cells.push(SoilCell {
+                water: parcel,
+                gases,
+                minerals,
+            });
+        }
+        Some(SoilWater { cells })
+    } else {
+        None
+    };
+    let soil_minerals = soil_water
+        .as_ref()
+        .map_or([0.0; 3], SoilWater::mineral_inventory);
     let karst = if karst_enabled {
         let initial_calcite_mol_m2 = finite_nonnegative(&mut input)?;
         let dissolved_mol_m2 = finite_nonnegative(&mut input)?;
@@ -1415,8 +1469,9 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         let rock = field.wall_stock();
         let [_, calcium, alkalinity] = field.solute_inventory();
         let error_limit = initial_calcite_mol_m2 * 1e-8;
-        if (rock + calcium - initial_calcite_mol_m2).abs() > error_limit
-            || (2.0 * rock + alkalinity - 2.0 * initial_calcite_mol_m2).abs() > 2.0 * error_limit
+        if (rock + (calcium + soil_minerals[1]) - initial_calcite_mol_m2).abs() > error_limit
+            || (2.0 * rock + (alkalinity + soil_minerals[2]) - 2.0 * initial_calcite_mol_m2).abs()
+                > 2.0 * error_limit
             || (rock - initial_calcite_mol_m2 + dissolved_mol_m2 - precipitated_mol_m2).abs()
                 > error_limit
         {
@@ -1442,9 +1497,14 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 *total += dissolved;
             }
         }
+        if let Some(soil) = &soil_water {
+            for (total, dissolved) in current.iter_mut().zip(soil.gas_inventory()) {
+                *total += dissolved;
+            }
+        }
         if let Some(field) = &karst {
             expected[2] += field.initial_calcite_mol_m2;
-            current[2] += field.carbon_stock();
+            current[2] += field.carbon_stock() + soil_minerals[0];
         }
         if current
             .into_iter()
@@ -1517,6 +1577,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         air_motion,
         ice,
         snow,
+        soil_water,
         paired_reproduction,
         greenhouse,
         weather,
@@ -1733,6 +1794,73 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soil_recharge_alone_is_a_valid_extended_checkpoint() {
+        let mut world = World::with_processes(
+            42,
+            false,
+            crate::world::Processes {
+                soil_recharge: true,
+                ..crate::world::Processes::default()
+            },
+        );
+        for _ in 0..96 {
+            world.step();
+        }
+        let encoded = encode(world.state());
+        assert!(encoded.starts_with(EXTENDED_MAGIC));
+        let restored = decode(&encoded).unwrap();
+        assert!(restored.soil_water().is_some());
+        assert_eq!(encoded, encode(restored.state()));
+    }
+
+    #[test]
+    fn delayed_soil_recharge_replays_with_cave_chemistry_and_dissolved_gases() {
+        let mut world = World::with_processes(
+            73,
+            true,
+            crate::world::Processes {
+                soil_recharge: true,
+                tributary_terrain: true,
+                bank_storage: true,
+                nutrients: true,
+                vegetation: true,
+                karst: true,
+                regional_air: true,
+                finite_rain_evaporation: true,
+                snowpack: true,
+                ..crate::world::Processes::default()
+            },
+        );
+        for _ in 0..211 {
+            world.step();
+        }
+        let soil = world.soil_water().unwrap();
+        assert!(soil.inventory().depth > 0.0);
+        assert!(soil.inventory().nutrient > 0.0);
+        assert!(soil.gas_inventory().into_iter().all(|amount| amount > 0.0));
+        let encoded = encode(world.state());
+        let mut resumed = decode(&encoded).unwrap();
+        assert_eq!(resumed.soil_water(), world.soil_water());
+        for _ in 0..229 {
+            world.step();
+            resumed.step();
+        }
+        assert_eq!(encode(world.state()), encode(resumed.state()));
+        for cell in resumed.measure_day().unwrap() {
+            for error in cell
+                .balance_error()
+                .into_iter()
+                .chain([cell.soil_balance_error()])
+            {
+                assert!(error.depth.abs() < 1e-12);
+                assert!(error.salt.abs() < 1e-11);
+                assert!(error.nutrient.abs() < 1e-12);
+            }
+        }
+        assert!(decode(&encode(resumed.state())).is_ok());
+    }
 
     #[test]
     fn carbonate_dissolution_widens_a_cave_and_replays_mineral_transport() {
@@ -2126,6 +2254,7 @@ mod tests {
             ice: true,
             snowpack: true,
             paired_reproduction: true,
+            soil_recharge: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
@@ -2155,6 +2284,7 @@ mod tests {
         assert!(restarted.has_seasons());
         assert!(restarted.heat().unwrap().has_finite_rain_evaporation());
         assert!(restarted.landslides().is_some());
+        assert!(restarted.soil_water().is_some());
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());
             world.step();

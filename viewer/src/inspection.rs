@@ -193,6 +193,14 @@ pub fn update(
             snow.depth(cell) * 1_000.0
         ));
     }
+    if let Some(soil) = world.soil_water() {
+        let water = soil.water(cell);
+        text.0.push_str(&format!(
+            "\nSoil water  {:.1} mm water equiv. | {:.2} kg/m3 salt",
+            water.depth * 1_000.0,
+            water.salinity()
+        ));
+    }
     if let Some(vegetation) = world.vegetation() {
         text.0.push_str(&format!(
             "\nCanopy      {:.0}%",
