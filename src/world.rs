@@ -124,6 +124,10 @@ pub struct CellBudget {
     pub bank_seepage_out: Water,
     pub bank_storage_in: Water,
     pub bank_storage_out: Water,
+    /// Signed water and solutes gained by the aquifer from the cave.
+    pub cave_ground_exchange: Water,
+    /// Pore water and solutes exported onto the surface by a slope failure.
+    pub landslide_ground_export: Water,
     /// Forward is from this cell toward its east or south neighbor, respectively.
     pub surface_east: SurfaceFlow,
     pub surface_south: SurfaceFlow,
@@ -160,6 +164,16 @@ pub struct CellBudget {
 }
 
 impl CellBudget {
+    /// Groundwater gained across adjacent aquifer faces, including solute mixing.
+    pub fn lateral_ground_exchange(&self) -> Water {
+        let mut exchange = self.routed[GROUND];
+        exchange.remove(self.bank_storage_in);
+        exchange.add(self.bank_seepage_out);
+        exchange.remove(self.cave_ground_exchange);
+        exchange.add(self.landslide_ground_export);
+        exchange
+    }
+
     pub fn balance_error(&self) -> [Water; 4] {
         let mut expected = self.initial;
         expected[SURFACE].add(self.rain);
@@ -1826,6 +1840,7 @@ impl World {
                 }
                 if RECORD {
                     budget[from].routed[GROUND].remove(parcel);
+                    budget[from].landslide_ground_export.add(parcel);
                     budget[to].routed[SURFACE].add(parcel);
                 }
             }
@@ -2334,6 +2349,12 @@ impl World {
                     } else if bank {
                         budget[from.0].bank_seepage_out.add(parcel);
                         budget[to.0].bank_seepage_in.add(parcel);
+                    } else if matches!(link.flux, Flux::CaveExchange) {
+                        if from.1 == GROUND {
+                            budget[from.0].cave_ground_exchange.remove(parcel);
+                        } else {
+                            budget[to.0].cave_ground_exchange.add(parcel);
+                        }
                     } else if matches!(link.flux, Flux::Runoff) {
                         let face = if j == i + 1 {
                             &mut budget[i].surface_east
@@ -3614,6 +3635,103 @@ mod tests {
     }
 
     #[test]
+    fn a_local_rain_pulse_recharges_and_drains_across_an_aquifer_face() {
+        let wet_cell = index(5, 5);
+        let receiver = index(6, 5);
+        let setup = |extra_vapor| {
+            let mut world = World::with_processes(
+                42,
+                false,
+                Processes {
+                    unconfined_groundwater: true,
+                    nutrients: true,
+                    ..Processes::default()
+                },
+            );
+            world
+                .links
+                .retain(|link| link.a == (wet_cell, GROUND) && link.b == (receiver, GROUND));
+            assert_eq!(world.links.len(), 1);
+            for site in [wet_cell, receiver] {
+                let tile = &mut world.terrain[site];
+                tile.bed = 20.0;
+                tile.permeability = REFERENCE_GROUND_PERMEABILITY;
+                tile.aquifer_thickness_m = 10.0;
+                let depth = tile.storage_for_ground_head(18.0);
+                world.state.water[site] = [Water::default(); 4];
+                world.state.water[site][GROUND].depth = depth;
+                world.state.water[site][AIR].depth = 0.0165 - 0.00013 * tile.bed;
+            }
+            // Same antecedent surface water and solutes in both controls.
+            world.state.water[wet_cell][SURFACE] = Water {
+                depth: 0.001,
+                salt: 0.0002,
+                nutrient: 0.00002,
+            };
+            world.state.water[wet_cell][AIR].depth += extra_vapor;
+            world
+        };
+        let mut wet = setup(0.08);
+        let mut dry = setup(0.0);
+        let wet_budget = wet.measure_day().unwrap();
+        let dry_budget = dry.measure_day().unwrap();
+        let rain = &wet_budget[wet_cell];
+        let nearby = &wet_budget[receiver];
+        assert!(rain.rain.depth > dry_budget[wet_cell].rain.depth);
+        assert!(rain.infiltration.depth > dry_budget[wet_cell].infiltration.depth);
+        assert!(
+            nearby.lateral_ground_exchange().depth
+                > dry_budget[receiver].lateral_ground_exchange().depth
+        );
+        assert!(nearby.lateral_ground_exchange().salt > 0.0);
+        assert!(nearby.lateral_ground_exchange().nutrient > 0.0);
+        for cell in [rain, nearby] {
+            let closure = cell.balance_error()[GROUND];
+            assert!(closure.depth.abs() < 1e-12);
+            assert!(closure.salt.abs() < 1e-12);
+            assert!(closure.nutrient.abs() < 1e-12);
+        }
+        let donor = rain.lateral_ground_exchange();
+        let recipient = nearby.lateral_ground_exchange();
+        assert_eq!(donor.depth, -recipient.depth);
+        assert_eq!(donor.salt, -recipient.salt);
+        assert_eq!(donor.nutrient, -recipient.nutrient);
+    }
+
+    #[test]
+    fn cave_exchange_is_reported_as_a_signed_groundwater_transfer() {
+        let mut world = World::with_nutrient_cycle(0, false);
+        let site = index(23, 21);
+        world
+            .links
+            .retain(|link| matches!(link.flux, Flux::CaveExchange) && link.a.0 == site);
+        let tile = world.terrain[site];
+        let mut budget = vec![CellBudget::default(); CELLS];
+        for expected_sign in [-1.0, 1.0] {
+            let cave = Water {
+                depth: 0.8,
+                salt: 0.4,
+                nutrient: 0.2,
+            };
+            let cave_head = tile.cave_head(cave.depth).unwrap();
+            world.state.water[site][CAVE] = cave;
+            world.state.water[site][GROUND] = Water {
+                depth: tile.storage_for_ground_head(cave_head - expected_sign * 1.0),
+                salt: 0.25,
+                nutrient: 0.1,
+            };
+            budget[site] = CellBudget::default();
+            world.route::<true>(&mut budget);
+            let exchange = budget[site].cave_ground_exchange;
+            assert!(exchange.depth * expected_sign > 0.0);
+            assert!(exchange.salt * expected_sign > 0.0);
+            assert!(exchange.nutrient * expected_sign > 0.0);
+            assert_eq!(exchange, budget[site].routed[GROUND]);
+            assert_eq!(budget[site].lateral_ground_exchange(), Water::default());
+        }
+    }
+
+    #[test]
     fn spring_totals_keep_discharge_and_backflow_separate() {
         let mut world = World::with_nutrient_cycle(0, false);
         world.links.retain(|link| matches!(link.flux, Flux::Spring));
@@ -3999,6 +4117,11 @@ mod tests {
             received.routed[SURFACE].nutrient,
             -budget[from].routed[GROUND].nutrient
         );
+        assert_eq!(
+            budget[from].landslide_ground_export,
+            received.routed[SURFACE]
+        );
+        assert_eq!(budget[from].lateral_ground_exchange(), Water::default());
     }
 
     #[test]

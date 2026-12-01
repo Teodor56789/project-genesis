@@ -607,8 +607,11 @@ The salt, cave, and life maps show surface salinity, cave fill and pressurizatio
 
 Use **--spring-series TICKS STEP** to replay the buried cave connection to the lower river. The CSV separates water discharged from the cave and water flowing back, with the salt and nutrients each direction carries. Each row shows the river outlet's depth and salinity at the end of the interval. The first row shows the starting state with zero interval transfers. The command leaves the source checkpoint intact.
 
+Use **--ground-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]** for one groundwater budget per day over the whole map or an inclusive rectangular area. It reports precipitation reaching the ground as water equivalent before snow partition, precipitation leaving the cloud layer, and evaporation from falling rain and the surface. Groundwater amounts include water, salt, and nutrients. Infiltration and bank recharge add to the groundwater store. Vertical seepage, bank discharge, and water removed by slope failure subtract from it. Positive net transfers from caves, adjacent aquifers, or vegetation add to the store. A negative net transfer leaves the store. The lateral term includes solute mixing across aquifer faces. Rain and evaporation are surface and atmospheric measurements, while the groundwater balance is calculated from the groundwater terms. The replay leaves the source checkpoint intact.
+
 ```powershell
 & $engine inspect $world --spring-series 960 96 | Set-Content runs\spring-series.csv
+& $engine inspect $world --ground-series 14 8 12 12 17 | Set-Content runs\upper-groundwater.csv
 ```
 
 Export an interactive map of a saved tick with `& $engine inspect $world --html runs/watershed.html`, then open the HTML file in a browser. Point at a cell or use the arrow keys to see its elevation, water depth, salinity, cave water, and resident's inherited salinity preference where applicable. The report is self-contained, reads only the saved checkpoint, and requires a new output file.

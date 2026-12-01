@@ -116,7 +116,10 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         }
         return cell_series_csv(checkpoint::load(path)?, ticks, stride, &stations);
     }
-    if let Some(format @ ("--water-series" | "--flow-series" | "--bank-series")) = format {
+    if let Some(
+        format @ ("--water-series" | "--ground-series" | "--flow-series" | "--bank-series"),
+    ) = format
+    {
         let days = args
             .next()
             .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
@@ -127,13 +130,15 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         } else {
             None
         };
-        let (x, y) = if format == "--water-series"
+        let (x, y) = if matches!(format, "--water-series" | "--ground-series")
             && let Some(first_x) = args.next()
         {
             let (min_x, min_y) = read_station(Some(first_x), args.next(), format)?;
             let (max_x, max_y) = read_station(args.next(), args.next(), format)?;
             if min_x > max_x || min_y > max_y {
-                return Err(usage("--water-series bounds must be in increasing order"));
+                return Err(usage(&format!(
+                    "{format} bounds must be in increasing order"
+                )));
             }
             (min_x..=max_x, min_y..=max_y)
         } else {
@@ -146,6 +151,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         return match section {
             Some(section) => flow_series_csv(world, days, section),
             None if format == "--bank-series" => bank_series_csv(world, days),
+            None if format == "--ground-series" => ground_series_csv(world, days, x, y),
             None => water_series_csv(world, days, x, y),
         };
     }
@@ -154,7 +160,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
         _ => {
             return Err(usage(
-                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --ground-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
             ));
         }
     };
@@ -1523,6 +1529,90 @@ fn bank_series_csv(world: World, days: u64) -> io::Result<()> {
             writeln!(out)?;
         }
         Ok(())
+    })
+}
+
+fn ground_series_csv(
+    world: World,
+    days: u64,
+    x: RangeInclusive<usize>,
+    y: RangeInclusive<usize>,
+) -> io::Result<()> {
+    type GroundTerm = (&'static str, fn(&CellBudget) -> Water);
+    let terms: [GroundTerm; 11] = [
+        ("initial_ground", |cell| cell.initial[GROUND]),
+        ("final_ground", |cell| cell.final_water[GROUND]),
+        ("infiltration", |cell| cell.infiltration),
+        ("vertical_seepage", |cell| cell.seepage),
+        ("bank_recharge", |cell| cell.bank_storage_in),
+        ("bank_discharge", |cell| cell.bank_seepage_out),
+        ("net_from_cave", |cell| cell.cave_ground_exchange),
+        ("net_lateral_ground", CellBudget::lateral_ground_exchange),
+        ("net_from_vegetation", |cell| cell.canopy_ground_exchange),
+        ("landslide_ground_export", |cell| {
+            cell.landslide_ground_export
+        }),
+        ("ground_balance_error", |cell| cell.balance_error()[GROUND]),
+    ];
+    let mut header = String::from(
+        "start_tick,end_tick,min_x,min_y,max_x,max_y,cells,final_mean_ground_head_m,ground_rain_m3,cloud_precipitation_m3,falling_rain_evaporation_m3,surface_evaporation_m3",
+    );
+    for (name, _) in terms {
+        header.push_str(&format!(",{name}_m3,{name}_salt_kg,{name}_nutrient_kg"));
+    }
+
+    let cells = x.clone().count() * y.clone().count();
+    let area = CELL_METRES.powi(2);
+    replay_days(world, days, &header, |out, start, world, budget| {
+        let mut totals = terms.map(|_| Water::default());
+        let mut ground_head = 0.0;
+        let [
+            mut rain,
+            mut cloud_rain,
+            mut rain_evaporation,
+            mut surface_evaporation,
+        ] = [0.0; 4];
+        for row in y.clone() {
+            for col in x.clone() {
+                let i = index(col, row);
+                let cell = &budget[i];
+                ground_head += world.terrain()[i].ground_head(cell.final_water[GROUND].depth);
+                rain += cell.rain.depth;
+                cloud_rain += cell.upper_rain_m;
+                rain_evaporation += cell.upper_rain_evaporated_m;
+                surface_evaporation += cell.evaporation.depth;
+                for (total, (_, read)) in totals.iter_mut().zip(terms) {
+                    let parcel = read(cell);
+                    total.depth += parcel.depth;
+                    total.salt += parcel.salt;
+                    total.nutrient += parcel.nutrient;
+                }
+            }
+        }
+        write!(
+            out,
+            "{start},{},{},{},{},{},{cells},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e}",
+            world.tick(),
+            x.start(),
+            y.start(),
+            x.end(),
+            y.end(),
+            ground_head / cells as f64,
+            rain * area,
+            cloud_rain * area,
+            rain_evaporation * area,
+            surface_evaporation * area,
+        )?;
+        for total in totals {
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e}",
+                total.depth * area,
+                total.salt * area,
+                total.nutrient * area,
+            )?;
+        }
+        writeln!(out)
     })
 }
 

@@ -11,6 +11,7 @@
 - Experimental `--paired-reproduction` models local partner encounters, two-parent inheritance, and an inherited reproductive drive. The inspector exposes both parent IDs.
 - The life inspector can replay multiple days of birth and death events and sample cumulative population and trait history.
 - The spring inspector reports discharge and backflow separately, including the salt and nutrients each direction carries.
+- Daily groundwater reports separate infiltration, bank exchange, lateral drainage, cave exchange, and vegetation transfers in a selected area.
 
 ## 1.0.0
 
