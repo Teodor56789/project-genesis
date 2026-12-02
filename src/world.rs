@@ -174,6 +174,7 @@ pub struct CellBudget {
     pub upper_snow_at_ground_m: f64,
     pub upper_snow_transit_initial_m: f64,
     pub upper_snow_transit_final_m: f64,
+    pub upper_snow_drift_m: f64,
     pub routed_sensible_heat_j_m2: f64,
     pub routed_dry_gas_mol_m2: crate::atmosphere::Gases,
     pub wind_vertical_vapor_m: f64,
@@ -226,6 +227,7 @@ impl CellBudget {
         // The ground precipitation budget includes rain and snow that survived the fall.
         expected[AIR].depth += self.upper_rain_m - self.upper_exchange_m;
         expected[AIR].depth += self.upper_snow_transit_initial_m - self.upper_snow_transit_final_m;
+        expected[AIR].depth += self.upper_snow_drift_m;
 
         let mut error = self.final_water;
         for layer in [SURFACE, GROUND, AIR, CAVE] {
@@ -251,7 +253,8 @@ impl CellBudget {
             - (self.upper_snow_transit_initial_m + self.upper_snow_formed_m
                 - self.upper_snow_melted_m
                 - self.upper_snow_sublimated_m
-                - self.upper_snow_at_ground_m)
+                - self.upper_snow_at_ground_m
+                + self.upper_snow_drift_m)
     }
 
     pub fn cloud_balance_error_m(&self) -> f64 {
@@ -643,6 +646,7 @@ pub struct Processes {
     pub snow_insulation: bool,
     pub falling_snow: bool,
     pub finite_snow_flight: bool,
+    pub snow_wind_drift: bool,
     pub soil_recharge: bool,
     pub frozen_soil: bool,
     pub paired_reproduction: bool,
@@ -958,7 +962,8 @@ impl World {
             processes.regional_air || processes.regional_air_humidity_percent.is_some();
         let cloud_infrared = processes.cloud_infrared || regional_air;
         let cloud_shading = processes.cloud_shading || cloud_infrared;
-        let falling_snow = processes.falling_snow || processes.finite_snow_flight;
+        let finite_snow_flight = processes.finite_snow_flight || processes.snow_wind_drift;
+        let falling_snow = processes.falling_snow || finite_snow_flight;
         let warm_clouds = processes.warm_clouds || cloud_shading || falling_snow;
         let air_circulation = processes.air_circulation || warm_clouds;
         let rain_recycling =
@@ -1217,11 +1222,11 @@ impl World {
             }
             heat.cloud_shading = cloud_shading;
             heat.cloud_infrared = cloud_infrared;
-            heat.finite_rain_evaporation =
-                processes.finite_rain_evaporation || processes.finite_snow_flight;
-            if processes.finite_snow_flight {
+            heat.finite_rain_evaporation = processes.finite_rain_evaporation || finite_snow_flight;
+            if finite_snow_flight {
                 heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
             }
+            heat.snow_wind_drift = processes.snow_wind_drift;
             if processes.observe_precipitation {
                 heat.ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
             }

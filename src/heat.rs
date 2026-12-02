@@ -2,7 +2,7 @@
 
 use crate::air_motion::AirMotion;
 use crate::meltwater::MeltwaterTrace;
-use crate::snow::{FREEZING_K, FUSION_J_M3, Snow, freeze_precipitation};
+use crate::snow::{FREEZING_K, FUSION_J_M3, Snow, drift_in_flight, freeze_precipitation};
 use crate::soil_heat::{Boundary, LONGWAVE_EMISSIVITY, STEFAN_BOLTZMANN, Soil};
 use crate::world::{AIR, CELLS, CellBudget, HEIGHT, MINUTES_PER_TICK, SURFACE, Tile, WIDTH, Water};
 
@@ -153,6 +153,7 @@ pub struct Heat {
     pub(crate) upper_vapor_m: Option<Vec<f64>>,
     pub(crate) clouds: Option<Vec<UpperCloud>>,
     pub(crate) snow_in_transit_m: Option<Vec<f64>>,
+    pub(crate) snow_wind_drift: bool,
     pub(crate) ground_precipitation_m: Option<Vec<[f32; 2]>>,
     pub(crate) cloud_shading: bool,
     pub(crate) cloud_infrared: bool,
@@ -196,6 +197,7 @@ impl Heat {
             upper_vapor_m: upper_air.then(|| vec![0.0; CELLS]),
             clouds: None,
             snow_in_transit_m: None,
+            snow_wind_drift: false,
             ground_precipitation_m: None,
             cloud_shading: false,
             cloud_infrared: false,
@@ -285,6 +287,10 @@ impl Heat {
 
     pub fn snow_in_transit_m(&self) -> Option<&[f64]> {
         self.snow_in_transit_m.as_deref()
+    }
+
+    pub fn has_snow_wind_drift(&self) -> bool {
+        self.snow_wind_drift
     }
 
     /// Liquid rain and solid snow water equivalent at each cell in the last completed tick.
@@ -474,6 +480,11 @@ impl Heat {
         if let Some((air, clouds)) = self.regional_air.as_mut().zip(self.clouds.as_mut()) {
             air.mix::<RECORD>(upper, clouds, budget);
         }
+        let drift_wind = circulation.filter(|_| self.snow_wind_drift);
+        // Move the previous cohort over the last segment before processing its arrival.
+        if let Some((snow, wind)) = self.snow_in_transit_m.as_mut().zip(drift_wind) {
+            drift_snow::<RECORD>(snow, before, PREVIOUS_SNOW_SECONDS, wind, budget);
+        }
         let mut rain = 0.0;
         let mut upper_condensation = 0.0;
         let falling_snow = snow.as_ref().is_some_and(|pack| pack.falling_snow);
@@ -568,12 +579,31 @@ impl Heat {
                 budget[i].snowfall_m += snowfall;
             }
         }
+        // Store the surviving new cohort at the end of its first descent segment.
+        if let Some((snow, wind)) = self.snow_in_transit_m.as_mut().zip(drift_wind) {
+            drift_snow::<RECORD>(snow, before, SECONDS, wind, budget);
+        }
         self.external_j_m2 -= upper_condensation * LATENT_J_PER_M3;
         rain
     }
 
     pub(crate) fn transpire(&mut self, cell: usize, metres: f64) {
         self.columns[cell].air_k -= LATENT_J_PER_M3 * metres / AIR_CAPACITY;
+    }
+}
+
+fn drift_snow<const RECORD: bool>(
+    snow: &mut [f64],
+    before: &mut [f64; CELLS],
+    seconds: f64,
+    wind: &AirMotion,
+    budget: &mut [CellBudget],
+) {
+    drift_in_flight(snow, before, seconds, wind);
+    if RECORD {
+        for ((cell, &end), &start) in budget.iter_mut().zip(snow.iter()).zip(before.iter()) {
+            cell.upper_snow_drift_m += end - start;
+        }
     }
 }
 

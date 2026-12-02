@@ -1844,6 +1844,7 @@ fn ground_series_csv(
         .heat()
         .and_then(|heat| heat.snow_in_transit_m())
         .is_some();
+    let tracks_snow_drift = world.heat().is_some_and(|heat| heat.has_snow_wind_drift());
     if tracks_snow {
         header.push_str(",snow_initial_m3,snow_final_m3,snowfall_m3,snowmelt_m3,snow_balance_error_m3,final_mean_second_soil_layer_k");
     }
@@ -1852,6 +1853,9 @@ fn ground_series_csv(
     }
     if tracks_snow_transit {
         header.push_str(SNOW_TRANSIT_CSV_COLUMNS);
+    }
+    if tracks_snow_drift {
+        header.push_str(",upper_snow_drift_m3");
     }
 
     let cells = x.clone().count() * y.clone().count();
@@ -1863,6 +1867,7 @@ fn ground_series_csv(
         let mut snow_totals = [0.0; 5];
         let mut falling_snow_totals = [0.0; 4];
         let mut snow_transit_totals = [0.0; 3];
+        let mut snow_drift = 0.0;
         let mut subsoil = 0.0;
         let snow_heat = world.heat().filter(|_| tracks_snow);
         let [
@@ -1875,6 +1880,7 @@ fn ground_series_csv(
             for col in x.clone() {
                 let i = index(col, row);
                 let cell = &budget[i];
+                snow_drift += cell.upper_snow_drift_m;
                 if tracks_soil_ice {
                     for (total, amount) in soil_ice_totals.iter_mut().zip(soil_ice_depths(cell)) {
                         *total += amount;
@@ -1964,6 +1970,9 @@ fn ground_series_csv(
             for amount in snow_transit_totals {
                 write!(out, ",{:.12e}", amount * area)?;
             }
+        }
+        if tracks_snow_drift {
+            write!(out, ",{:.12e}", snow_drift * area)?;
         }
         writeln!(out)
     })
@@ -2175,6 +2184,7 @@ fn budget_csv(mut world: World) -> io::Result<()> {
         .heat()
         .and_then(|heat| heat.snow_in_transit_m())
         .is_some();
+    let snow_drift = world.heat().is_some_and(|heat| heat.has_snow_wind_drift());
     let soil = world.soil_water().is_some();
     let soil_ice = world.soil_water().is_some_and(|soil| soil.has_pore_ice());
     let upper = world.heat().and_then(|heat| heat.upper_vapor_m()).is_some();
@@ -2253,6 +2263,9 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     }
     if snow_transit {
         write!(out, "{SNOW_TRANSIT_CSV_COLUMNS}")?;
+    }
+    if snow_drift {
+        write!(out, ",upper_snow_drift_m3")?;
     }
     if wind_heat {
         write!(out, ",wind_sensible_heat_j")?;
@@ -2402,6 +2415,9 @@ fn budget_csv(mut world: World) -> io::Result<()> {
             for amount in snow_transit_depths(cell) {
                 write!(out, ",{:.12e}", amount * area)?;
             }
+        }
+        if snow_drift {
+            write!(out, ",{:.12e}", cell.upper_snow_drift_m * area)?;
         }
         if wind_heat {
             write!(out, ",{:.12e}", cell.routed_sensible_heat_j_m2 * area)?;

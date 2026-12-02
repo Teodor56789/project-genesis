@@ -68,6 +68,7 @@ const FALLING_SNOW_FLAG: u64 = 1 << 31;
 const FINITE_SNOW_FLIGHT_FLAG: u64 = 1 << 32;
 const FROZEN_SOIL_FLAG: u64 = 1 << 33;
 const PRECIPITATION_SAMPLE_FLAG: u64 = 1 << 34;
+const SNOW_WIND_DRIFT_FLAG: u64 = 1 << 35;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -439,6 +440,11 @@ fn encode(state: &State) -> Vec<u8> {
                     .is_some()
                 {
                     PRECIPITATION_SAMPLE_FLAG
+                } else {
+                    0
+                }
+                | if state.heat.as_ref().is_some_and(Heat::has_snow_wind_drift) {
+                    SNOW_WIND_DRIFT_FLAG
                 } else {
                     0
                 },
@@ -887,6 +893,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let finite_snow_flight = flags & FINITE_SNOW_FLIGHT_FLAG != 0;
     let frozen_soil = flags & FROZEN_SOIL_FLAG != 0;
     let precipitation_sample = flags & PRECIPITATION_SAMPLE_FLAG != 0;
+    let snow_wind_drift = flags & SNOW_WIND_DRIFT_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -919,7 +926,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | FALLING_SNOW_FLAG
         | FINITE_SNOW_FLIGHT_FLAG
         | FROZEN_SOIL_FLAG
-        | PRECIPITATION_SAMPLE_FLAG;
+        | PRECIPITATION_SAMPLE_FLAG
+        | SNOW_WIND_DRIFT_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -977,6 +985,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (finite_snow_flight && !(falling_snow && finite_rain_evaporation))
         || (frozen_soil && !(soil_recharge && thermal_enabled))
         || (precipitation_sample && !(upper_air && thermal_enabled))
+        || (snow_wind_drift && !(finite_snow_flight && air_circulation))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1438,6 +1447,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             } else {
                 None
             },
+            snow_wind_drift,
             ground_precipitation_m: if precipitation_sample {
                 Some(
                     (0..CELLS)
@@ -2576,6 +2586,43 @@ mod tests {
     }
 
     #[test]
+    fn drifting_snow_closes_local_budgets_and_replays() {
+        use crate::world::AIR;
+
+        let cold = controlled_cold_cloud(true);
+        let mut state = cold.state().clone();
+        state.heat.as_mut().unwrap().snow_wind_drift = true;
+        for column in &mut state.air_motion.as_mut().unwrap().columns {
+            column.east_momentum = 0.20 * column.effective_depth_m;
+        }
+        let mut continuous = World::from_state(state);
+        continuous.step();
+        let saved = encode(continuous.state());
+        let mut resumed = decode(&saved).unwrap();
+        assert!(resumed.heat().unwrap().has_snow_wind_drift());
+        let budgets = resumed.measure_day().unwrap();
+        assert!(
+            budgets
+                .iter()
+                .any(|cell| cell.upper_snow_drift_m.abs() > 1e-6)
+        );
+        assert!(budgets.iter().all(|cell| {
+            cell.falling_snow_balance_error_m().abs() < 1e-12
+                && cell.balance_error()[AIR].depth.abs() < 1e-12
+        }));
+        let net = budgets
+            .iter()
+            .map(|cell| cell.upper_snow_drift_m)
+            .sum::<f64>();
+        assert!(net.abs() < 1e-12);
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        assert_eq!(encode(resumed.state()), encode(continuous.state()));
+        assert!(decode(&encode(resumed.state())).is_ok());
+    }
+
+    #[test]
     fn finite_snow_flight_checkpoint_preserves_a_cohort_still_aloft() {
         let mut continuous = controlled_cold_cloud(true);
         continuous.step();
@@ -2794,6 +2841,7 @@ mod tests {
             snow_insulation: true,
             falling_snow: true,
             finite_snow_flight: true,
+            snow_wind_drift: true,
             observe_precipitation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
