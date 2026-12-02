@@ -8,7 +8,7 @@ use crate::canopy::{
 use crate::channel::{Face as ChannelFace, Reach, Section};
 use crate::crust::Crust;
 use crate::geomorphology::{Geomorphology, Scratch};
-use crate::heat::{Heat, SurfaceForcing};
+use crate::heat::{AirScratch, Heat, SurfaceForcing};
 use crate::ice::Ice;
 use crate::karst::{Karst, Solutes};
 use crate::lava::{LavaField, Parcel};
@@ -175,6 +175,7 @@ pub struct CellBudget {
     pub upper_snow_transit_initial_m: f64,
     pub upper_snow_transit_final_m: f64,
     pub upper_snow_drift_m: f64,
+    pub upper_rain_drift_m: f64,
     pub routed_sensible_heat_j_m2: f64,
     pub routed_dry_gas_mol_m2: crate::atmosphere::Gases,
     pub wind_vertical_vapor_m: f64,
@@ -228,6 +229,7 @@ impl CellBudget {
         expected[AIR].depth += self.upper_rain_m - self.upper_exchange_m;
         expected[AIR].depth += self.upper_snow_transit_initial_m - self.upper_snow_transit_final_m;
         expected[AIR].depth += self.upper_snow_drift_m;
+        expected[AIR].depth += self.upper_rain_drift_m;
 
         let mut error = self.final_water;
         for layer in [SURFACE, GROUND, AIR, CAVE] {
@@ -647,6 +649,7 @@ pub struct Processes {
     pub falling_snow: bool,
     pub finite_snow_flight: bool,
     pub snow_wind_drift: bool,
+    pub rain_wind_drift: bool,
     pub soil_recharge: bool,
     pub frozen_soil: bool,
     pub paired_reproduction: bool,
@@ -675,7 +678,7 @@ pub struct World {
     sediment_scratch: Option<Scratch>,
     slope_movements: Vec<Movement>,
     lava_parcels: Vec<Parcel>,
-    air_heat_scratch: Option<Box<[f64; CELLS]>>,
+    air_heat_scratch: Option<AirScratch>,
     karst_scratch: Option<Vec<[Solutes; 4]>>,
     gas_scratch: Option<GasScratch>,
 }
@@ -964,7 +967,8 @@ impl World {
         let cloud_shading = processes.cloud_shading || cloud_infrared;
         let finite_snow_flight = processes.finite_snow_flight || processes.snow_wind_drift;
         let falling_snow = processes.falling_snow || finite_snow_flight;
-        let warm_clouds = processes.warm_clouds || cloud_shading || falling_snow;
+        let warm_clouds =
+            processes.warm_clouds || cloud_shading || falling_snow || processes.rain_wind_drift;
         let air_circulation = processes.air_circulation || warm_clouds;
         let rain_recycling =
             processes.rain_recycling || air_circulation || processes.finite_rain_evaporation;
@@ -1222,11 +1226,14 @@ impl World {
             }
             heat.cloud_shading = cloud_shading;
             heat.cloud_infrared = cloud_infrared;
-            heat.finite_rain_evaporation = processes.finite_rain_evaporation || finite_snow_flight;
+            heat.finite_rain_evaporation = processes.finite_rain_evaporation
+                || finite_snow_flight
+                || processes.rain_wind_drift;
             if finite_snow_flight {
                 heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
             }
             heat.snow_wind_drift = processes.snow_wind_drift;
+            heat.rain_wind_drift = processes.rain_wind_drift;
             if processes.observe_precipitation {
                 heat.ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
             }
@@ -1248,7 +1255,7 @@ impl World {
             state.population.reserve(2 * CELLS - state.population.len());
         }
         let terrain = terrain_from_state(&state);
-        let air_heat_scratch = state.heat.as_ref().map(|_| Box::new([0.0; CELLS]));
+        let air_heat_scratch = state.heat.as_ref().map(AirScratch::new);
         let karst_scratch = state.karst.as_ref().map(|karst| karst.liquid.clone());
         let sediment_scratch = state
             .geomorphology
@@ -1716,7 +1723,7 @@ impl World {
         self.climate_and_infiltration::<RECORD, TRACE>(light, budget, trace.as_deref_mut());
         if let Some((heat, scratch)) = self.state.heat.as_mut().zip(self.air_heat_scratch.as_mut())
         {
-            heat.mix_air(scratch);
+            heat.mix_air(&mut scratch.before);
             if heat.upper_vapor_m().is_some() {
                 let circulation = self
                     .state

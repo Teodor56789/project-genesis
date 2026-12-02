@@ -76,6 +76,7 @@ Run options
   --falling-snow        Form, melt and sublimate snow before it reaches the ground (new/bench)
   --finite-snow-flight  Limit snow exchange rates and let solid snow fall across ticks (new/bench)
   --snow-wind-drift     Carry snow in flight with horizontal wind (new/bench)
+  --rain-wind-drift     Carry falling rain with horizontal wind (new/bench)
   --observe-precipitation  Save upper-air rain and snow arrivals from the last tick (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
@@ -384,6 +385,10 @@ impl Options {
                 options.processes.snow_wind_drift = true;
                 continue;
             }
+            if name == "--rain-wind-drift" && mode != "resume" {
+                options.processes.rain_wind_drift = true;
+                continue;
+            }
             if name == "--soil-recharge" && mode != "resume" {
                 options.processes.soil_recharge = true;
                 continue;
@@ -511,6 +516,7 @@ impl Options {
                 && !options.processes.falling_snow
                 && !options.processes.finite_snow_flight
                 && !options.processes.snow_wind_drift
+                && !options.processes.rain_wind_drift
                 && !options.processes.cloud_shading
                 && !options.processes.cloud_infrared
                 && !options.processes.regional_air

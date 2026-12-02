@@ -22,6 +22,7 @@
 - The `--precipitation-trace-series` inspector traces rain, snow, or both from upper-air arrivals in a selected area and tick window.
 - `--observe-precipitation` saves each cell's latest rain and snow arrivals. The native viewer can show the measured precipitation on the surface map.
 - Experimental `--snow-wind-drift` moves snow still in flight with the modeled wind and reports its net horizontal transfer.
+- Experimental `--rain-wind-drift` moves liquid precipitation downwind before it lands. Storm traces and viewer observations use the destination cells.
 
 ## 1.0.0
 

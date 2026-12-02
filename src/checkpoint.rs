@@ -69,6 +69,7 @@ const FINITE_SNOW_FLIGHT_FLAG: u64 = 1 << 32;
 const FROZEN_SOIL_FLAG: u64 = 1 << 33;
 const PRECIPITATION_SAMPLE_FLAG: u64 = 1 << 34;
 const SNOW_WIND_DRIFT_FLAG: u64 = 1 << 35;
+const RAIN_WIND_DRIFT_FLAG: u64 = 1 << 36;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -445,6 +446,11 @@ fn encode(state: &State) -> Vec<u8> {
                 }
                 | if state.heat.as_ref().is_some_and(Heat::has_snow_wind_drift) {
                     SNOW_WIND_DRIFT_FLAG
+                } else {
+                    0
+                }
+                | if state.heat.as_ref().is_some_and(Heat::has_rain_wind_drift) {
+                    RAIN_WIND_DRIFT_FLAG
                 } else {
                     0
                 },
@@ -894,6 +900,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let frozen_soil = flags & FROZEN_SOIL_FLAG != 0;
     let precipitation_sample = flags & PRECIPITATION_SAMPLE_FLAG != 0;
     let snow_wind_drift = flags & SNOW_WIND_DRIFT_FLAG != 0;
+    let rain_wind_drift = flags & RAIN_WIND_DRIFT_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -927,7 +934,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | FINITE_SNOW_FLIGHT_FLAG
         | FROZEN_SOIL_FLAG
         | PRECIPITATION_SAMPLE_FLAG
-        | SNOW_WIND_DRIFT_FLAG;
+        | SNOW_WIND_DRIFT_FLAG
+        | RAIN_WIND_DRIFT_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -986,6 +994,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (frozen_soil && !(soil_recharge && thermal_enabled))
         || (precipitation_sample && !(upper_air && thermal_enabled))
         || (snow_wind_drift && !(finite_snow_flight && air_circulation))
+        || (rain_wind_drift && !(finite_rain_evaporation && air_circulation))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1448,6 +1457,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 None
             },
             snow_wind_drift,
+            rain_wind_drift,
             ground_precipitation_m: if precipitation_sample {
                 Some(
                     (0..CELLS)
@@ -2586,6 +2596,87 @@ mod tests {
     }
 
     #[test]
+    fn rain_wind_drift_reports_and_tags_the_downwind_landing_cell() {
+        use crate::meltwater::{MeltwaterTrace, PrecipitationPhase};
+        use crate::world::{AIR, Processes, index};
+
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                rain_wind_drift: true,
+                observe_precipitation: true,
+                ..Processes::default()
+            },
+        );
+        let source = index(5, 20);
+        let target = index(6, 20);
+        let mut state = world.state().clone();
+        state.heat.as_mut().unwrap().clouds.as_mut().unwrap()[source].liquid_m += 0.02;
+        state.initial.depth += 0.02;
+        for column in &mut state.air_motion.as_mut().unwrap().columns {
+            column.east_momentum = 0.5 * column.effective_depth_m;
+        }
+        let mut control = state.clone();
+        control.heat.as_mut().unwrap().rain_wind_drift = false;
+        let mut control = World::from_state(control);
+        control.step();
+        let vertical = control.heat().unwrap().ground_precipitation_m().unwrap()[source][0];
+        assert!(vertical > 0.0);
+
+        let mut observed = World::from_state(state.clone());
+        let mut trace = MeltwaterTrace::from_upper_precipitation(
+            &observed,
+            6..=6,
+            20..=20,
+            0,
+            1,
+            PrecipitationPhase::Rain,
+        )
+        .unwrap();
+        assert!(observed.advance_meltwater_day(&mut trace));
+        let mut continuous = World::from_state(state);
+        continuous.step();
+        let downwind = continuous.heat().unwrap().ground_precipitation_m().unwrap()[target][0];
+        assert_eq!(downwind, vertical);
+        let totals = trace.totals();
+        assert_eq!(totals.input_rain_m as f32, downwind);
+        assert!(totals.balance_error_m.abs() < 1e-14);
+        let mut measured = World::from_state(continuous.state().clone());
+        let budgets = measured.measure_day().unwrap();
+        assert!(
+            budgets
+                .iter()
+                .any(|cell| cell.upper_rain_drift_m.abs() > 1e-9)
+        );
+        assert!(
+            budgets
+                .iter()
+                .all(|cell| cell.balance_error()[AIR].depth.abs() < 1e-12)
+        );
+        assert!(
+            budgets
+                .iter()
+                .map(|cell| cell.upper_rain_drift_m)
+                .sum::<f64>()
+                .abs()
+                < 1e-12
+        );
+        for _ in 1..TICKS_PER_DAY {
+            continuous.step();
+        }
+        let bytes = encode(continuous.state());
+        assert_eq!(encode(observed.state()), bytes);
+        let mut resumed = decode(&bytes).unwrap();
+        assert!(resumed.heat().unwrap().has_rain_wind_drift());
+        resumed.measure_day().unwrap();
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        assert_eq!(encode(resumed.state()), encode(continuous.state()));
+    }
+
+    #[test]
     fn drifting_snow_closes_local_budgets_and_replays() {
         use crate::world::AIR;
 
@@ -2842,6 +2933,7 @@ mod tests {
             falling_snow: true,
             finite_snow_flight: true,
             snow_wind_drift: true,
+            rain_wind_drift: true,
             observe_precipitation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,

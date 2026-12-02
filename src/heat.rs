@@ -154,6 +154,7 @@ pub struct Heat {
     pub(crate) clouds: Option<Vec<UpperCloud>>,
     pub(crate) snow_in_transit_m: Option<Vec<f64>>,
     pub(crate) snow_wind_drift: bool,
+    pub(crate) rain_wind_drift: bool,
     pub(crate) ground_precipitation_m: Option<Vec<[f32; 2]>>,
     pub(crate) cloud_shading: bool,
     pub(crate) cloud_infrared: bool,
@@ -161,6 +162,20 @@ pub struct Heat {
     pub(crate) rain_recycling: bool,
     pub initial_j_m2: f64,
     pub external_j_m2: f64,
+}
+
+pub(crate) struct AirScratch {
+    pub(crate) before: Box<[f64; CELLS]>,
+    rain: Option<Box<[f64; CELLS]>>,
+}
+
+impl AirScratch {
+    pub(crate) fn new(heat: &Heat) -> Self {
+        Self {
+            before: Box::new([0.0; CELLS]),
+            rain: heat.rain_wind_drift.then(|| Box::new([0.0; CELLS])),
+        }
+    }
 }
 
 impl Heat {
@@ -198,6 +213,7 @@ impl Heat {
             clouds: None,
             snow_in_transit_m: None,
             snow_wind_drift: false,
+            rain_wind_drift: false,
             ground_precipitation_m: None,
             cloud_shading: false,
             cloud_infrared: false,
@@ -291,6 +307,10 @@ impl Heat {
 
     pub fn has_snow_wind_drift(&self) -> bool {
         self.snow_wind_drift
+    }
+
+    pub fn has_rain_wind_drift(&self) -> bool {
+        self.rain_wind_drift
     }
 
     /// Liquid rain and solid snow water equivalent at each cell in the last completed tick.
@@ -439,7 +459,7 @@ impl Heat {
     pub(crate) fn advance_upper_air<const RECORD: bool, const TRACE: bool>(
         &mut self,
         water: &mut [[Water; 4]],
-        before: &mut [f64; CELLS],
+        scratch: &mut AirScratch,
         circulation: Option<&AirMotion>,
         mut snow: Option<&mut Snow>,
         budget: &mut [CellBudget],
@@ -448,6 +468,8 @@ impl Heat {
         let Some(upper) = &mut self.upper_vapor_m else {
             return 0.0;
         };
+        let before = scratch.before.as_mut();
+        let mut drifting_rain = scratch.rain.as_deref_mut().zip(circulation);
         let flow = circulation.map(AirMotion::upper_flow);
         for (i, (vapor, stores)) in upper.iter_mut().zip(water.iter_mut()).enumerate() {
             let upward = (stores[AIR].depth - *vapor) * (SECONDS / VENTILATION_SECONDS);
@@ -488,7 +510,7 @@ impl Heat {
         let mut rain = 0.0;
         let mut upper_condensation = 0.0;
         let falling_snow = snow.as_ref().is_some_and(|pack| pack.falling_snow);
-        for (i, (vapor, stores)) in upper.iter_mut().zip(water).enumerate() {
+        for (i, (vapor, stores)) in upper.iter_mut().zip(water.iter_mut()).enumerate() {
             let (phase, falling, snow_formed) = if let Some(clouds) = &mut self.clouds {
                 let column = &mut self.columns[i];
                 let cloud = &mut clouds[i];
@@ -554,12 +576,18 @@ impl Heat {
                     .map_or(0.0, |pack| pack.deposit(i, liquid_at_ground, air));
                 (liquid_at_ground - snowfall, snowfall)
             };
-            stores[SURFACE].depth += ground_rain;
+            let rain_here = if let Some((rain, _)) = &mut drifting_rain {
+                rain[i] = ground_rain;
+                0.0
+            } else {
+                stores[SURFACE].depth += ground_rain;
+                ground_rain
+            };
             if let Some(samples) = &mut self.ground_precipitation_m {
-                samples[i] = [ground_rain as f32, snowfall as f32];
+                samples[i] = [rain_here as f32, snowfall as f32];
             }
             if TRACE && let Some(trace) = &mut trace {
-                trace.receive_ground_precipitation(i, ground_rain, snowfall);
+                trace.receive_ground_precipitation(i, rain_here, snowfall);
             }
             let ground_total = if falling_snow {
                 ground_rain + snowfall
@@ -582,6 +610,23 @@ impl Heat {
         // Store the surviving new cohort at the end of its first descent segment.
         if let Some((snow, wind)) = self.snow_in_transit_m.as_mut().zip(drift_wind) {
             drift_snow::<RECORD>(snow, before, SECONDS, wind, budget);
+        }
+        if let Some((landed, wind)) = drifting_rain {
+            drift_in_flight(landed, before, RAIN_FALL_SECONDS, wind);
+            for (i, (&depth, stores)) in landed.iter().zip(water).enumerate() {
+                stores[SURFACE].depth += depth;
+                if let Some(samples) = &mut self.ground_precipitation_m {
+                    samples[i][0] = depth as f32;
+                }
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.receive_ground_precipitation(i, depth, 0.0);
+                }
+                if RECORD {
+                    let net_drift = depth - before[i];
+                    budget[i].rain.depth += net_drift;
+                    budget[i].upper_rain_drift_m += net_drift;
+                }
+            }
         }
         self.external_j_m2 -= upper_condensation * LATENT_J_PER_M3;
         rain
