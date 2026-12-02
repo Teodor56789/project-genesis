@@ -1990,6 +1990,11 @@ mod tests {
         assert!(totals.soil_recharge_m > 0.0);
         assert!(totals.surface_routing_m > 0.0);
         assert!(totals.balance_error_m.abs() < 1e-14);
+        assert!(totals.first_groundwater_via_soil_m > 0.0);
+        assert!(totals.first_groundwater_via_soil_m <= totals.soil_recharge_m + 1e-14);
+        assert!(totals.stores_m[TraceStore::Ground as usize] <= totals.first_groundwater_m + 1e-14);
+        assert!(totals.first_groundwater_m <= totals.initial_m);
+        assert!(totals.first_groundwater_balance_error_m.abs() < 1e-14);
         assert_eq!(encode(traced.state()), encode(ordinary.state()));
     }
 

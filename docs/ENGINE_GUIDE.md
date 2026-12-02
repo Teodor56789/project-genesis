@@ -277,6 +277,8 @@ Use **--snowmelt-series DAYS MIN_X MIN_Y MAX_X MAX_Y** to trace the snow already
 
 Only the snow in the source rectangle is tagged, and the report counts its destinations across the whole map. Evaporation and offshore export end the tag's path. The balance compares tagged water still on the map plus those exits against the initial pack. Cumulative routing and recharge measure passages and can count the same water more than once. The initial tracer requires a snowpack-enabled save without vegetation, whose water uptake and return are outside the current tracer budget.
 
+`first_groundwater_m3` counts tagged water the first time it enters groundwater anywhere in the map. `first_groundwater_via_soil_m3` gives the portion that first entered from shallow soil. The total that reached groundwater, the water still on the map awaiting first arrival, and the exits before first arrival sum to the opening tagged volume. The first-arrival balance reports the residual of that sum.
+
 ### Optional nutrient cycle
 
 Create a separate world with **--nutrients** to try dissolved uptake, tissue storage and recycling. Nutrient rides with liquid water, stays behind during evaporation, and enters wet cells from decomposing detritus. Organisms need enough energy and stored nutrient to divide. Each offspring receives a share of the parent's material. Death returns the organism's remaining nutrient to detritus where it dies.

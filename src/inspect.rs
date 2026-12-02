@@ -1568,7 +1568,14 @@ fn snowmelt_series_csv(
     let mut out = BufWriter::new(io::stdout().lock());
     writeln!(
         out,
-        "tick,source_min_x,source_min_y,source_max_x,source_max_y,initial_tagged_m3,tagged_snow_m3,tagged_surface_m3,tagged_surface_ice_m3,tagged_soil_m3,tagged_pore_ice_m3,tagged_ground_m3,tagged_cave_m3,cumulative_evaporated_m3,cumulative_offshore_m3,cumulative_soil_recharge_m3,cumulative_surface_routing_m3,balance_error_m3"
+        concat!(
+            "tick,source_min_x,source_min_y,source_max_x,source_max_y,initial_tagged_m3,",
+            "tagged_snow_m3,tagged_surface_m3,tagged_surface_ice_m3,tagged_soil_m3,",
+            "tagged_pore_ice_m3,tagged_ground_m3,tagged_cave_m3,cumulative_evaporated_m3,",
+            "cumulative_offshore_m3,cumulative_soil_recharge_m3,cumulative_surface_routing_m3,",
+            "balance_error_m3,first_groundwater_m3,first_groundwater_via_soil_m3,",
+            "waiting_for_groundwater_m3,exit_before_groundwater_m3,first_groundwater_balance_error_m3"
+        )
     )?;
 
     let area = CELL_METRES.powi(2);
@@ -1590,6 +1597,11 @@ fn snowmelt_series_csv(
             totals.soil_recharge_m,
             totals.surface_routing_m,
             totals.balance_error_m,
+            totals.first_groundwater_m,
+            totals.first_groundwater_via_soil_m,
+            totals.waiting_for_groundwater_m,
+            totals.first_groundwater_exit_m,
+            totals.first_groundwater_balance_error_m,
         ] {
             write!(out, ",{:.12e}", depth * area)?;
         }

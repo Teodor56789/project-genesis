@@ -18,6 +18,7 @@
 - Experimental `--finite-snow-flight` limits melting and sublimation during descent and keeps snow still aloft in the next checkpoint. Daily budgets reconcile the in-flight store.
 - Experimental `--frozen-soil` freezes shallow pore water and slows water exchange through ice-filled soil. Daily budgets and the native cell inspector expose pore ice.
 - The `--snowmelt-series` inspector follows water from an existing snowpack through runoff, ice, soil, groundwater, and caves during a read-only replay.
+- Snowmelt reports count first groundwater arrival once per volume of tagged water, with a separate breakdown for arrival through shallow soil.
 
 ## 1.0.0
 
