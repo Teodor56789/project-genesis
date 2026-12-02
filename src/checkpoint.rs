@@ -11,7 +11,9 @@ use crate::canopy::{Canopy, CanopyField};
 use crate::crust::{Crust, PATCH_COUNT};
 use crate::fault::Patch;
 use crate::geomorphology::{FOUNDING_COARSE_SOIL, FOUNDING_SOIL, Geomorphology, Sediment};
-use crate::heat::{Heat, HeatColumn, MAX_SURFACE_WATER_CAPACITY, RegionalAir, UpperCloud};
+use crate::heat::{
+    Heat, HeatColumn, MAX_SURFACE_WATER_CAPACITY, RainDropDiameter, RegionalAir, UpperCloud,
+};
 use crate::ice::Ice;
 use crate::karst::{Karst, Solutes};
 use crate::lava::{LavaCell, LavaField};
@@ -70,6 +72,7 @@ const FROZEN_SOIL_FLAG: u64 = 1 << 33;
 const PRECIPITATION_SAMPLE_FLAG: u64 = 1 << 34;
 const SNOW_WIND_DRIFT_FLAG: u64 = 1 << 35;
 const RAIN_WIND_DRIFT_FLAG: u64 = 1 << 36;
+const RAIN_DROP_DIAMETER_FLAG: u64 = 1 << 37;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -453,10 +456,23 @@ fn encode(state: &State) -> Vec<u8> {
                     RAIN_WIND_DRIFT_FLAG
                 } else {
                     0
+                }
+                | if state
+                    .heat
+                    .as_ref()
+                    .and_then(Heat::rain_drop_diameter_um)
+                    .is_some()
+                {
+                    RAIN_DROP_DIAMETER_FLAG
+                } else {
+                    0
                 },
         );
         if custom_width {
             put_integer(&mut bytes, u64::from(state.channel_width.metres()));
+        }
+        if let Some(diameter) = state.heat.as_ref().and_then(Heat::rain_drop_diameter_um) {
+            put_integer(&mut bytes, u64::from(diameter));
         }
     } else if state.vegetation.is_some() {
         let flags = u8::from(geomorphology)
@@ -901,6 +917,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let precipitation_sample = flags & PRECIPITATION_SAMPLE_FLAG != 0;
     let snow_wind_drift = flags & SNOW_WIND_DRIFT_FLAG != 0;
     let rain_wind_drift = flags & RAIN_WIND_DRIFT_FLAG != 0;
+    let custom_rain_drop_diameter = flags & RAIN_DROP_DIAMETER_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -935,7 +952,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | FROZEN_SOIL_FLAG
         | PRECIPITATION_SAMPLE_FLAG
         | SNOW_WIND_DRIFT_FLAG
-        | RAIN_WIND_DRIFT_FLAG;
+        | RAIN_WIND_DRIFT_FLAG
+        | RAIN_DROP_DIAMETER_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -995,6 +1013,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (precipitation_sample && !(upper_air && thermal_enabled))
         || (snow_wind_drift && !(finite_snow_flight && air_circulation))
         || (rain_wind_drift && !(finite_rain_evaporation && air_circulation))
+        || (custom_rain_drop_diameter && !finite_rain_evaporation)
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1032,6 +1051,14 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             .ok_or_else(|| invalid("invalid custom channel width"))?
     } else {
         InsetChannelWidth::STANDARD
+    };
+    let rain_drop_diameter = if custom_rain_drop_diameter {
+        Some(
+            RainDropDiameter::new(integer(&mut input)?)
+                .ok_or_else(|| invalid("invalid rain drop diameter"))?,
+        )
+    } else {
+        None
     };
     let tick = integer(&mut input)?;
     let rng = integer(&mut input)?;
@@ -1458,6 +1485,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             },
             snow_wind_drift,
             rain_wind_drift,
+            rain_drop_diameter,
             ground_precipitation_m: if precipitation_sample {
                 Some(
                     (0..CELLS)
@@ -2934,6 +2962,7 @@ mod tests {
             finite_snow_flight: true,
             snow_wind_drift: true,
             rain_wind_drift: true,
+            rain_drop_diameter: RainDropDiameter::new(2200),
             observe_precipitation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
@@ -2968,6 +2997,10 @@ mod tests {
         assert!(restarted.snow().unwrap().has_insulation());
         assert!(restarted.snow().unwrap().falling_snow);
         assert!(restarted.heat().unwrap().snow_in_transit_m().is_some());
+        assert_eq!(
+            restarted.heat().unwrap().rain_drop_diameter_um(),
+            Some(2200)
+        );
         assert!(restarted.heat().unwrap().ground_precipitation_m().is_some());
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());

@@ -8,7 +8,7 @@ use crate::canopy::{
 use crate::channel::{Face as ChannelFace, Reach, Section};
 use crate::crust::Crust;
 use crate::geomorphology::{Geomorphology, Scratch};
-use crate::heat::{AirScratch, Heat, SurfaceForcing};
+use crate::heat::{AirScratch, Heat, RainDropDiameter, SurfaceForcing};
 use crate::ice::Ice;
 use crate::karst::{Karst, Solutes};
 use crate::lava::{LavaField, Parcel};
@@ -650,6 +650,7 @@ pub struct Processes {
     pub finite_snow_flight: bool,
     pub snow_wind_drift: bool,
     pub rain_wind_drift: bool,
+    pub rain_drop_diameter: Option<RainDropDiameter>,
     pub soil_recharge: bool,
     pub frozen_soil: bool,
     pub paired_reproduction: bool,
@@ -970,8 +971,10 @@ impl World {
         let warm_clouds =
             processes.warm_clouds || cloud_shading || falling_snow || processes.rain_wind_drift;
         let air_circulation = processes.air_circulation || warm_clouds;
-        let rain_recycling =
-            processes.rain_recycling || air_circulation || processes.finite_rain_evaporation;
+        let rain_recycling = processes.rain_recycling
+            || air_circulation
+            || processes.finite_rain_evaporation
+            || processes.rain_drop_diameter.is_some();
         let upper_air = processes.upper_air || rain_recycling || processes.observe_precipitation;
         let air_gas_transport = processes.air_gas_transport || air_circulation;
         let air_heat_transport = processes.air_heat_transport || air_gas_transport;
@@ -1228,12 +1231,14 @@ impl World {
             heat.cloud_infrared = cloud_infrared;
             heat.finite_rain_evaporation = processes.finite_rain_evaporation
                 || finite_snow_flight
-                || processes.rain_wind_drift;
+                || processes.rain_wind_drift
+                || processes.rain_drop_diameter.is_some();
             if finite_snow_flight {
                 heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
             }
             heat.snow_wind_drift = processes.snow_wind_drift;
             heat.rain_wind_drift = processes.rain_wind_drift;
+            heat.rain_drop_diameter = processes.rain_drop_diameter;
             if processes.observe_precipitation {
                 heat.ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
             }

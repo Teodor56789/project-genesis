@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use genesis_engine::atmosphere::FoundingAir;
 use genesis_engine::checkpoint::{self, Session};
+use genesis_engine::heat::RainDropDiameter;
 use genesis_engine::world::{InsetChannelWidth, Processes, World};
 use inspect::describe;
 
@@ -77,6 +78,7 @@ Run options
   --finite-snow-flight  Limit snow exchange rates and let solid snow fall across ticks (new/bench)
   --snow-wind-drift     Carry snow in flight with horizontal wind (new/bench)
   --rain-wind-drift     Carry falling rain with horizontal wind (new/bench)
+  --rain-drop-diameter-um N  Set a representative liquid drop diameter from 1000 to 2500 µm (new/bench)
   --observe-precipitation  Save upper-air rain and snow arrivals from the last tick (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
@@ -473,6 +475,12 @@ impl Options {
                     options.processes.regional_air_humidity_percent = Some(value as u8);
                 }
                 "--ticks" => options.ticks = Some(value),
+                "--rain-drop-diameter-um" if mode != "resume" => {
+                    options.processes.rain_drop_diameter =
+                        Some(RainDropDiameter::new(value).ok_or_else(|| {
+                            usage("rain drop diameter must be between 1000 and 2500 micrometres")
+                        })?);
+                }
                 "--channel-width-m" if mode != "resume" => {
                     options.processes.channel_width =
                         Some(InsetChannelWidth::new(value).ok_or_else(|| {

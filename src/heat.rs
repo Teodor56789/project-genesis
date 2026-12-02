@@ -155,6 +155,7 @@ pub struct Heat {
     pub(crate) snow_in_transit_m: Option<Vec<f64>>,
     pub(crate) snow_wind_drift: bool,
     pub(crate) rain_wind_drift: bool,
+    pub(crate) rain_drop_diameter: Option<RainDropDiameter>,
     pub(crate) ground_precipitation_m: Option<Vec<[f32; 2]>>,
     pub(crate) cloud_shading: bool,
     pub(crate) cloud_infrared: bool,
@@ -167,6 +168,45 @@ pub struct Heat {
 pub(crate) struct AirScratch {
     pub(crate) before: Box<[f64; CELLS]>,
     rain: Option<Box<[f64; CELLS]>>,
+}
+
+/// Representative liquid drop diameter used by the finite evaporation model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RainDropDiameter(u16);
+
+impl RainDropDiameter {
+    pub fn new(micrometres: u64) -> Option<Self> {
+        (1000..=2500)
+            .contains(&micrometres)
+            .then_some(Self(micrometres as u16))
+    }
+
+    pub fn micrometres(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RainDrop {
+    radius_m: f64,
+    fall_seconds: f64,
+}
+
+impl RainDrop {
+    const REFERENCE: Self = Self {
+        radius_m: 0.0007,
+        fall_seconds: RAIN_FALL_SECONDS,
+    };
+
+    fn for_diameter(diameter: RainDropDiameter) -> Self {
+        let millimetres = f64::from(diameter.micrometres()) / 1000.0;
+        // Atlas et al. (1973) terminal velocity fit, with diameter in millimetres.
+        let fall_speed_m_s = 9.65 - 10.3 * (-0.6 * millimetres).exp();
+        Self {
+            radius_m: millimetres / 2000.0,
+            fall_seconds: FALL_DISTANCE_M / fall_speed_m_s,
+        }
+    }
 }
 
 impl AirScratch {
@@ -214,6 +254,7 @@ impl Heat {
             snow_in_transit_m: None,
             snow_wind_drift: false,
             rain_wind_drift: false,
+            rain_drop_diameter: None,
             ground_precipitation_m: None,
             cloud_shading: false,
             cloud_infrared: false,
@@ -311,6 +352,10 @@ impl Heat {
 
     pub fn has_rain_wind_drift(&self) -> bool {
         self.rain_wind_drift
+    }
+
+    pub fn rain_drop_diameter_um(&self) -> Option<u16> {
+        self.rain_drop_diameter.map(RainDropDiameter::micrometres)
     }
 
     /// Liquid rain and solid snow water equivalent at each cell in the last completed tick.
@@ -470,6 +515,9 @@ impl Heat {
         };
         let before = scratch.before.as_mut();
         let mut drifting_rain = scratch.rain.as_deref_mut().zip(circulation);
+        let drop = self
+            .rain_drop_diameter
+            .map_or(RainDrop::REFERENCE, RainDrop::for_diameter);
         let flow = circulation.map(AirMotion::upper_flow);
         for (i, (vapor, stores)) in upper.iter_mut().zip(water.iter_mut()).enumerate() {
             let upward = (stores[AIR].depth - *vapor) * (SECONDS / VENTILATION_SECONDS);
@@ -548,6 +596,7 @@ impl Heat {
                     falling - snow_formed,
                     snow_formed,
                     transit[i],
+                    drop,
                     air,
                     lower_vapor,
                 );
@@ -559,7 +608,7 @@ impl Heat {
                     snow_formed,
                     falling_snow,
                     self.rain_recycling,
-                    self.finite_rain_evaporation,
+                    self.finite_rain_evaporation.then_some(drop),
                     air,
                     lower_vapor,
                 )
@@ -612,7 +661,7 @@ impl Heat {
             drift_snow::<RECORD>(snow, before, SECONDS, wind, budget);
         }
         if let Some((landed, wind)) = drifting_rain {
-            drift_in_flight(landed, before, RAIN_FALL_SECONDS, wind);
+            drift_in_flight(landed, before, drop.fall_seconds, wind);
             for (i, (&depth, stores)) in landed.iter().zip(water).enumerate() {
                 stores[SURFACE].depth += depth;
                 if let Some(samples) = &mut self.ground_precipitation_m {
@@ -663,7 +712,7 @@ fn instant_precipitation(
     snow_formed: f64,
     falling_snow: bool,
     rain_recycling: bool,
-    finite_rain_evaporation: bool,
+    drop: Option<RainDrop>,
     air: &mut f64,
     vapor: &mut f64,
 ) -> PrecipitationArrival {
@@ -678,8 +727,8 @@ fn instant_precipitation(
         falling
     };
     let evaporated_m = if rain_recycling && falling_rain > 0.0 {
-        let limit = if finite_rain_evaporation {
-            falling_rain * drop_evaporation_fraction(*air, *vapor)
+        let limit = if let Some(drop) = drop {
+            falling_rain * drop_evaporation_fraction(*air, *vapor, drop, drop.fall_seconds)
         } else {
             falling_rain
         };
@@ -717,6 +766,7 @@ fn advance_snow_transit(
     rain_m: f64,
     new_snow_m: f64,
     arriving_snow_m: f64,
+    drop: RainDrop,
     air_k: &mut f64,
     vapor_m: &mut f64,
 ) -> (PrecipitationArrival, f64) {
@@ -730,11 +780,16 @@ fn advance_snow_transit(
     };
     // Both cohorts begin this tick in the same column. The previous cohort
     // lands first, then rain, while new snow stays in flight until next tick.
-    flight.expose(air_k, vapor_m, PREVIOUS_SNOW_SECONDS);
+    flight.expose(air_k, vapor_m, PREVIOUS_SNOW_SECONDS, drop);
     let ground_snow = std::mem::take(&mut flight.arriving_snow_m);
-    flight.expose(air_k, vapor_m, RAIN_FALL_SECONDS - PREVIOUS_SNOW_SECONDS);
+    flight.expose(
+        air_k,
+        vapor_m,
+        drop.fall_seconds - PREVIOUS_SNOW_SECONDS,
+        drop,
+    );
     let ground_rain = std::mem::take(&mut flight.rain_m);
-    flight.expose(air_k, vapor_m, SECONDS - RAIN_FALL_SECONDS);
+    flight.expose(air_k, vapor_m, SECONDS - drop.fall_seconds, drop);
     (
         PrecipitationArrival {
             rain_m: ground_rain + flight.rain_m,
@@ -750,13 +805,13 @@ fn advance_snow_transit(
 }
 
 impl SnowTransit {
-    fn expose(&mut self, air_k: &mut f64, vapor_m: &mut f64, seconds: f64) {
+    fn expose(&mut self, air_k: &mut f64, vapor_m: &mut f64, seconds: f64, drop: RainDrop) {
         let snow_m = self.new_snow_m + self.arriving_snow_m;
         if self.rain_m == 0.0 && snow_m == 0.0 {
             return;
         }
         let rain_limit = if self.rain_m > 0.0 {
-            self.rain_m * drop_evaporation_fraction_over(*air_k, *vapor_m, seconds)
+            self.rain_m * drop_evaporation_fraction(*air_k, *vapor_m, drop, seconds)
         } else {
             0.0
         };
@@ -886,12 +941,7 @@ impl UpperCloud {
     }
 }
 
-fn drop_evaporation_fraction(air_k: f64, vapor_m: f64) -> f64 {
-    drop_evaporation_fraction_over(air_k, vapor_m, RAIN_FALL_SECONDS)
-}
-
-fn drop_evaporation_fraction_over(air_k: f64, vapor_m: f64, seconds: f64) -> f64 {
-    const RADIUS_M: f64 = 0.0007;
+fn drop_evaporation_fraction(air_k: f64, vapor_m: f64, drop: RainDrop, seconds: f64) -> f64 {
     const VENTILATION: f64 = 6.0;
     const LIQUID_DENSITY_KG_M3: f64 = 1000.0;
     // Over the 1 km air column, a metre of water equivalent is numerically
@@ -899,7 +949,7 @@ fn drop_evaporation_fraction_over(air_k: f64, vapor_m: f64, seconds: f64) -> f64
     let deficit = (saturation_depth_m(air_k) - vapor_m).max(0.0);
     let radius_squared_loss =
         2.0 * VAPOR_DIFFUSIVITY_M2_S * VENTILATION * deficit * seconds / LIQUID_DENSITY_KG_M3;
-    particle_mass_loss(radius_squared_loss / RADIUS_M.powi(2))
+    particle_mass_loss(radius_squared_loss / drop.radius_m.powi(2))
 }
 
 fn particle_mass_loss(fractional_area_loss: f64) -> f64 {
@@ -963,6 +1013,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smaller_rain_drops_fall_longer_and_lose_more_water() {
+        let small = RainDrop::for_diameter(RainDropDiameter::new(1000).unwrap());
+        let large = RainDrop::for_diameter(RainDropDiameter::new(2500).unwrap());
+        assert!(PREVIOUS_SNOW_SECONDS < large.fall_seconds);
+        assert!(large.fall_seconds < small.fall_seconds && small.fall_seconds < SECONDS);
+        let temperature = 283.0;
+        let vapor = 0.60 * saturation_depth_m(temperature);
+        let small_loss = drop_evaporation_fraction(temperature, vapor, small, small.fall_seconds);
+        let large_loss = drop_evaporation_fraction(temperature, vapor, large, large.fall_seconds);
+        assert!(small_loss > large_loss && large_loss > 0.0);
+    }
+
+    #[test]
     fn formed_snow_partially_melts_in_warm_air_and_keeps_its_heat_budget() {
         let mut upper_k = FREEZING_K - 2.0;
         let mut lower_k = FREEZING_K + 0.5;
@@ -1015,14 +1078,27 @@ mod tests {
         let mut air_k = 265.0;
         let mut vapor_m = snow_saturation_depth_m(air_k);
         let formed = 0.004;
-        let (first, in_transit) = advance_snow_transit(0.0, formed, 0.0, &mut air_k, &mut vapor_m);
+        let (first, in_transit) = advance_snow_transit(
+            0.0,
+            formed,
+            0.0,
+            RainDrop::REFERENCE,
+            &mut air_k,
+            &mut vapor_m,
+        );
         assert_eq!(first.snow.solid_m, 0.0);
         assert_eq!(first.snow.sublimated_m, 0.0);
         assert_eq!(first.snow.melted_m, 0.0);
         assert_eq!(in_transit, formed);
 
-        let (second, in_transit) =
-            advance_snow_transit(0.0, 0.0, in_transit, &mut air_k, &mut vapor_m);
+        let (second, in_transit) = advance_snow_transit(
+            0.0,
+            0.0,
+            in_transit,
+            RainDrop::REFERENCE,
+            &mut air_k,
+            &mut vapor_m,
+        );
         assert_eq!(second.snow.solid_m, formed);
         assert_eq!(in_transit, 0.0);
         assert_eq!(air_k, 265.0);
@@ -1033,8 +1109,11 @@ mod tests {
         let air_k = 265.0;
         let vapor_m = 0.5 * snow_saturation_depth_m(air_k);
         let initial_m = 0.003;
-        let run =
-            |new, prior| advance_snow_transit(0.0, new, prior, &mut { air_k }, &mut { vapor_m });
+        let run = |new, prior| {
+            advance_snow_transit(0.0, new, prior, RainDrop::REFERENCE, &mut { air_k }, &mut {
+                vapor_m
+            })
+        };
         let (brief, _) = run(0.0, initial_m);
         let (long, pending) = run(initial_m, 0.0);
         assert!(brief.snow.sublimated_m > 0.0);
@@ -1051,8 +1130,14 @@ mod tests {
         let ice = snow_saturation_depth_m(air_k);
         let liquid = saturation_depth_m(air_k);
         let vapor_m = 0.5 * (ice + liquid);
-        let (arrival, _) =
-            advance_snow_transit(0.004, 0.003, 0.002, &mut { air_k }, &mut { vapor_m });
+        let (arrival, _) = advance_snow_transit(
+            0.004,
+            0.003,
+            0.002,
+            RainDrop::REFERENCE,
+            &mut { air_k },
+            &mut { vapor_m },
+        );
         assert!(arrival.evaporated_m > 0.0);
         assert_eq!(arrival.snow.sublimated_m, 0.0);
         assert_eq!(arrival.snow.solid_m, 0.002);
@@ -1072,8 +1157,14 @@ mod tests {
         let prior_snow_m = 0.003;
         let mut air_k = initial_air_k;
         let mut vapor_m = initial_vapor_m;
-        let (arrival, pending) =
-            advance_snow_transit(rain_m, new_snow_m, prior_snow_m, &mut air_k, &mut vapor_m);
+        let (arrival, pending) = advance_snow_transit(
+            rain_m,
+            new_snow_m,
+            prior_snow_m,
+            RainDrop::REFERENCE,
+            &mut air_k,
+            &mut vapor_m,
+        );
 
         assert!(arrival.evaporated_m > 0.0);
         assert!(arrival.snow.sublimated_m > 0.0);
@@ -1097,9 +1188,27 @@ mod tests {
     fn a_finite_fall_allows_rain_to_reach_unsaturated_ground() {
         let temperature = 288.0;
         let saturated = saturation_depth_m(temperature);
-        assert_eq!(drop_evaporation_fraction(temperature, saturated), 0.0);
-        let moist = drop_evaporation_fraction(temperature, 0.9 * saturated);
-        let dry = drop_evaporation_fraction(temperature, 0.7 * saturated);
+        assert_eq!(
+            drop_evaporation_fraction(
+                temperature,
+                saturated,
+                RainDrop::REFERENCE,
+                RAIN_FALL_SECONDS
+            ),
+            0.0
+        );
+        let moist = drop_evaporation_fraction(
+            temperature,
+            0.9 * saturated,
+            RainDrop::REFERENCE,
+            RAIN_FALL_SECONDS,
+        );
+        let dry = drop_evaporation_fraction(
+            temperature,
+            0.7 * saturated,
+            RainDrop::REFERENCE,
+            RAIN_FALL_SECONDS,
+        );
         assert!(0.0 < moist && moist < dry && dry < 1.0);
         let vapor = 0.7 * saturated;
         let rain = 0.0004;
