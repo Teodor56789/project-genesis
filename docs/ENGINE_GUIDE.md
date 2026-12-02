@@ -269,6 +269,14 @@ Use **--frozen-soil** to enable shallow recharge and heat. The first temperature
 
 The snapshot CSV and cell inspector show liquid soil water and pore ice separately. The daily `--budget` and `--ground-series` reports track freezing, thaw and the remaining ice. Compare with **--soil-recharge --thermal** under matching conditions. The cubic flow reduction is provisional. The model uses one representative soil temperature and does not resolve frost heave, ice lenses, or heat carried by infiltrating water. Checkpoints with pore ice require an updated reader. [Measured infiltration during thaw](https://doi.org/10.2136/vzj2011.0188) · [Frozen-soil conductivity model](https://doi.org/10.1029/2008WR007012)
 
+Use **--snowmelt-series DAYS MIN_X MIN_Y MAX_X MAX_Y** to trace the snow already on the ground inside a rectangle in a saved world. The report samples the opening tick and each following simulated day. The snow tag follows transfers in proportion to its share of each donor store. It follows refreezing, thaw, shallow recharge, cave flow and surface routing. Snow and rain that arrive later dilute the tag. The original checkpoint stays untouched.
+
+```powershell
+& $engine inspect runs\snow-study.genesis --snowmelt-series 10 0 15 15 25 | Set-Content runs\snowmelt.csv
+```
+
+Only the snow in the source rectangle is tagged, and the report counts its destinations across the whole map. Evaporation and offshore export end the tag's path. The balance compares tagged water still on the map plus those exits against the initial pack. Cumulative routing and recharge measure passages and can count the same water more than once. The initial tracer requires a snowpack-enabled save without vegetation, whose water uptake and return are outside the current tracer budget.
+
 ### Optional nutrient cycle
 
 Create a separate world with **--nutrients** to try dissolved uptake, tissue storage and recycling. Nutrient rides with liquid water, stays behind during evaporation, and enters wet cells from decomposing detritus. Organisms need enough energy and stored nutrient to divide. Each offspring receives a share of the parent's material. Death returns the organism's remaining nutrient to detritus where it dies.

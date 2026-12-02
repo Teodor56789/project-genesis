@@ -15,6 +15,7 @@ pub mod ice_phase;
 pub mod karst;
 pub mod lava;
 pub mod magma;
+pub mod meltwater;
 pub mod offshore;
 pub mod slope;
 pub mod snow;

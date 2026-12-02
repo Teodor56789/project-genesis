@@ -9,6 +9,7 @@ use std::time::Duration;
 use genesis_engine::atmosphere::GAS_NAMES;
 use genesis_engine::basins;
 use genesis_engine::checkpoint;
+use genesis_engine::meltwater::{MeltwaterTrace, TraceStore};
 use genesis_engine::world::{
     CAVE, CELL_METRES, CellBudget, FLUX_NAMES, GROUND, HEIGHT, LifeEvent, MINUTES_PER_TICK, Region,
     SPRING_OUTLET, SURFACE, TICKS_PER_DAY, WET, WIDTH, Water, World, gravity, index,
@@ -117,7 +118,8 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         return cell_series_csv(checkpoint::load(path)?, ticks, stride, &stations);
     }
     if let Some(
-        format @ ("--water-series" | "--ground-series" | "--flow-series" | "--bank-series"),
+        format @ ("--water-series" | "--ground-series" | "--snowmelt-series" | "--flow-series"
+        | "--bank-series"),
     ) = format
     {
         let days = args
@@ -130,9 +132,14 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         } else {
             None
         };
-        let (x, y) = if matches!(format, "--water-series" | "--ground-series")
-            && let Some(first_x) = args.next()
-        {
+        let first_x = match format {
+            "--snowmelt-series" => Some(args.next().ok_or_else(|| {
+                usage("--snowmelt-series needs source bounds MIN_X MIN_Y MAX_X MAX_Y")
+            })?),
+            "--water-series" | "--ground-series" => args.next(),
+            _ => None,
+        };
+        let (x, y) = if let Some(first_x) = first_x {
             let (min_x, min_y) = read_station(Some(first_x), args.next(), format)?;
             let (max_x, max_y) = read_station(args.next(), args.next(), format)?;
             if min_x > max_x || min_y > max_y {
@@ -152,6 +159,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
             Some(section) => flow_series_csv(world, days, section),
             None if format == "--bank-series" => bank_series_csv(world, days),
             None if format == "--ground-series" => ground_series_csv(world, days, x, y),
+            None if format == "--snowmelt-series" => snowmelt_series_csv(world, days, x, y),
             None => water_series_csv(world, days, x, y),
         };
     }
@@ -160,7 +168,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
         _ => {
             return Err(usage(
-                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --ground-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --ground-series, --snowmelt-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
             ));
         }
     };
@@ -1536,6 +1544,72 @@ fn replay_days(
         background.pace(sample);
     }
     Ok(())
+}
+
+fn snowmelt_series_csv(
+    mut world: World,
+    days: u64,
+    x: RangeInclusive<usize>,
+    y: RangeInclusive<usize>,
+) -> io::Result<()> {
+    if world.vegetation().is_some() {
+        return Err(usage(
+            "--snowmelt-series requires a world without vegetation",
+        ));
+    }
+    let end = days
+        .checked_mul(TICKS_PER_DAY)
+        .and_then(|ticks| world.tick().checked_add(ticks))
+        .ok_or_else(|| usage("snowmelt replay would exceed the maximum tick"))?;
+    let [min_x, min_y, max_x, max_y] = [*x.start(), *y.start(), *x.end(), *y.end()];
+    let mut trace = MeltwaterTrace::from_snow(&world, x, y)
+        .ok_or_else(|| usage("--snowmelt-series requires a checkpoint with snowpack"))?;
+    let mut background = host::Background::start(DEFAULT_BUSY_CPU_PERCENT)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "tick,source_min_x,source_min_y,source_max_x,source_max_y,initial_tagged_m3,tagged_snow_m3,tagged_surface_m3,tagged_surface_ice_m3,tagged_soil_m3,tagged_pore_ice_m3,tagged_ground_m3,tagged_cave_m3,cumulative_evaporated_m3,cumulative_offshore_m3,cumulative_soil_recharge_m3,cumulative_surface_routing_m3,balance_error_m3"
+    )?;
+
+    let area = CELL_METRES.powi(2);
+    loop {
+        let tick = world.tick();
+        let totals = trace.totals();
+        write!(out, "{tick},{min_x},{min_y},{max_x},{max_y}")?;
+        for depth in [
+            totals.initial_m,
+            totals.stores_m[TraceStore::Snow as usize],
+            totals.stores_m[TraceStore::Surface as usize],
+            totals.stores_m[TraceStore::SurfaceIce as usize],
+            totals.stores_m[TraceStore::Soil as usize],
+            totals.stores_m[TraceStore::PoreIce as usize],
+            totals.stores_m[TraceStore::Ground as usize],
+            totals.stores_m[TraceStore::Cave as usize],
+            totals.evaporated_m,
+            totals.offshore_m,
+            totals.soil_recharge_m,
+            totals.surface_routing_m,
+            totals.balance_error_m,
+        ] {
+            write!(out, ",{:.12e}", depth * area)?;
+        }
+        writeln!(out)?;
+        out.flush()?;
+        if tick == end {
+            return Ok(());
+        }
+        if host::stop_requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snowmelt replay interrupted",
+            ));
+        }
+        if !world.advance_meltwater_day(&mut trace) {
+            return Err(usage("snowmelt replay could not advance by a day"));
+        }
+        let sample = background.sample()?;
+        background.pace(sample);
+    }
 }
 
 fn bank_series_csv(world: World, days: u64) -> io::Result<()> {

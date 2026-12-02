@@ -1950,6 +1950,50 @@ mod tests {
     }
 
     #[test]
+    fn snowmelt_trace_recharges_groundwater_without_changing_checkpoint_bytes() {
+        use crate::meltwater::{MeltwaterTrace, TraceStore};
+        use crate::world::{GROUND, Processes, index};
+
+        let site = index(5, 5);
+        let original = World::with_processes(
+            42,
+            false,
+            Processes {
+                frozen_soil: true,
+                snowpack: true,
+                ice: true,
+                ..Processes::default()
+            },
+        );
+        let mut state = original.state().clone();
+        let tile = original.terrain()[site];
+        state.water[site][GROUND].depth = tile.storage_for_ground_head(tile.bed - 4.0);
+        state.snow.as_mut().unwrap().depth_m[site] = 0.02;
+        state.snow.as_mut().unwrap().fallen_m = 0.02;
+        state.heat.as_mut().unwrap().columns[site]
+            .soil
+            .temperatures_k = [285.0; 4];
+
+        let mut ordinary = World::from_state(state.clone());
+        let mut traced = World::from_state(state);
+        let mut trace = MeltwaterTrace::from_snow(&traced, 5..=5, 5..=5).unwrap();
+        assert!(trace.is_within_water_inventory(&traced));
+        assert!(traced.advance_meltwater_day(&mut trace));
+        assert!(trace.is_within_water_inventory(&traced));
+        for _ in 0..TICKS_PER_DAY {
+            ordinary.step();
+        }
+
+        let totals = trace.totals();
+        assert_eq!(totals.initial_m, 0.02);
+        assert!(totals.stores_m[TraceStore::Ground as usize] > 0.0);
+        assert!(totals.soil_recharge_m > 0.0);
+        assert!(totals.surface_routing_m > 0.0);
+        assert!(totals.balance_error_m.abs() < 1e-14);
+        assert_eq!(encode(traced.state()), encode(ordinary.state()));
+    }
+
+    #[test]
     fn frozen_soil_checkpoint_rejects_invalid_ice_depth() {
         let world = World::with_processes(
             42,

@@ -24,6 +24,7 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine inspect <checkpoint> [--map [water|salt|cave|life|terrain|plants|heat|ice|snow] | --csv | --budget | --cell-series TICKS STEP X Y [X Y ...] | --flow-series DAYS east|south CUT FIRST LAST | --events | --basins | --basin-changes <later-checkpoint> | --html <new-file>]
   genesis-engine inspect <checkpoint> --water-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --ground-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
+  genesis-engine inspect <checkpoint> --snowmelt-series DAYS MIN_X MIN_Y MAX_X MAX_Y
   genesis-engine inspect <checkpoint> --wet-path-series TICKS STEP START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --life-series TICKS STEP
   genesis-engine inspect <checkpoint> --spring-series TICKS STEP

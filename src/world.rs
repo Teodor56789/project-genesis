@@ -13,6 +13,7 @@ use crate::ice::Ice;
 use crate::karst::{Karst, Solutes};
 use crate::lava::{LavaField, Parcel};
 use crate::magma::Eruption;
+use crate::meltwater::{MeltwaterTrace, TraceStore};
 use crate::offshore::Offshore;
 use crate::slope::{self, Landslides, Movement};
 use crate::snow::Snow;
@@ -1603,6 +1604,18 @@ impl World {
         self.advance::<false, true>(&mut [], events);
     }
 
+    /// Replay one day, observing a tracer seeded from this world's snowpack.
+    /// Returns false if the world uses vegetation or cannot advance a full day.
+    pub fn advance_meltwater_day(&mut self, trace: &mut MeltwaterTrace) -> bool {
+        if self.vegetation().is_some() || self.tick().checked_add(TICKS_PER_DAY).is_none() {
+            return false;
+        }
+        for _ in 0..TICKS_PER_DAY {
+            self.advance_internal::<false, false, true>(&mut [], &mut Vec::new(), Some(trace));
+        }
+        true
+    }
+
     /// Advance a diagnostic copy by one full day while recording each material transfer.
     pub fn measure_day(&mut self) -> Option<Vec<CellBudget>> {
         self.tick().checked_add(TICKS_PER_DAY)?;
@@ -1681,8 +1694,17 @@ impl World {
         budget: &mut [CellBudget],
         events: &mut Vec<LifeEvent>,
     ) {
+        self.advance_internal::<RECORD, OBSERVE, false>(budget, events, None);
+    }
+
+    fn advance_internal<const RECORD: bool, const OBSERVE: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        events: &mut Vec<LifeEvent>,
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let light = self.light();
-        self.climate_and_infiltration::<RECORD>(light, budget);
+        self.climate_and_infiltration::<RECORD, TRACE>(light, budget, trace.as_deref_mut());
         if let Some((heat, scratch)) = self.state.heat.as_mut().zip(self.air_heat_scratch.as_mut())
         {
             heat.mix_air(scratch);
@@ -1711,10 +1733,10 @@ impl World {
             );
             self.state.flux[Flux::Vapor as usize].depth += vapor;
         }
-        self.route::<RECORD>(budget);
-        self.exchange_offshore::<RECORD>(budget);
-        self.advance_snow::<RECORD>(budget);
-        self.advance_ice::<RECORD>(budget);
+        self.route::<RECORD, TRACE>(budget, trace.as_deref_mut());
+        self.exchange_offshore::<RECORD, TRACE>(budget, trace.as_deref_mut());
+        self.advance_snow::<RECORD, TRACE>(budget, trace.as_deref_mut());
+        self.advance_ice::<RECORD, TRACE>(budget, trace.as_deref_mut());
         if let Some((model, scratch)) = self
             .state
             .atmosphere
@@ -1732,13 +1754,17 @@ impl World {
         self.state.tick += 1;
         if self.state.tick.is_multiple_of(TICKS_PER_DAY) {
             self.advance_geology();
-            self.advance_slopes::<RECORD>(budget);
+            self.advance_slopes::<RECORD, TRACE>(budget, trace);
             self.advance_canopy::<RECORD>(budget);
         }
         self.advance_lava();
     }
 
-    fn advance_snow<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn advance_snow<const RECORD: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let Some((snow, heat)) = self.state.snow.as_mut().zip(self.state.heat.as_mut()) else {
             return;
         };
@@ -1750,6 +1776,14 @@ impl World {
             .enumerate()
         {
             let amount = snow.melt(i, column);
+            if TRACE && let Some(trace) = &mut trace {
+                trace.transfer(
+                    (i, TraceStore::Snow),
+                    (i, TraceStore::Surface),
+                    amount,
+                    snow.depth(i) + amount,
+                );
+            }
             water[SURFACE].depth += amount;
             if RECORD {
                 budget[i].snowmelt_m += amount;
@@ -1757,7 +1791,11 @@ impl World {
         }
     }
 
-    fn advance_ice<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn advance_ice<const RECORD: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let Some((ice, heat)) = self.state.ice.as_mut().zip(self.state.heat.as_mut()) else {
             return;
         };
@@ -1768,7 +1806,29 @@ impl World {
             .zip(&mut heat.columns)
             .enumerate()
         {
+            let before = if TRACE {
+                (water[SURFACE].depth, ice.depth(i))
+            } else {
+                (0.0, 0.0)
+            };
             let changed = ice.equilibrate(i, &mut water[SURFACE], column);
+            if TRACE && let Some(trace) = &mut trace {
+                if changed > 0.0 {
+                    trace.transfer(
+                        (i, TraceStore::Surface),
+                        (i, TraceStore::SurfaceIce),
+                        changed,
+                        before.0,
+                    );
+                } else if changed < 0.0 {
+                    trace.transfer(
+                        (i, TraceStore::SurfaceIce),
+                        (i, TraceStore::Surface),
+                        -changed,
+                        before.1,
+                    );
+                }
+            }
             if RECORD {
                 budget[i].frozen_surface_m += changed;
             }
@@ -1838,7 +1898,11 @@ impl World {
         }
     }
 
-    fn exchange_offshore<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn exchange_offshore<const RECORD: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let Some(offshore) = &mut self.state.offshore else {
             return;
         };
@@ -1860,6 +1924,12 @@ impl World {
                 continue;
             }
             let proportion = depth / source.depth;
+            if TRACE
+                && !from_offshore
+                && let Some(trace) = &mut trace
+            {
+                trace.export_offshore(i, depth, source.depth);
+            }
             let parcel = source.parcel(depth);
             source.remove(parcel);
             destination.add(parcel);
@@ -1890,7 +1960,11 @@ impl World {
         }
     }
 
-    fn advance_slopes<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn advance_slopes<const RECORD: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let Some(statistics) = &mut self.state.landslides else {
             return;
         };
@@ -1934,6 +2008,14 @@ impl World {
             if pore_water > 0.0 {
                 let old = self.state.water[from][GROUND];
                 let parcel = old.parcel(pore_water);
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.transfer(
+                        (from, TraceStore::Ground),
+                        (to, TraceStore::Surface),
+                        pore_water,
+                        old.depth,
+                    );
+                }
                 self.state.water[from][GROUND].remove(parcel);
                 self.state.water[to][SURFACE].add(parcel);
                 if let Some((air, scratch)) = &mut atmosphere {
@@ -2042,10 +2124,11 @@ impl World {
         }
     }
 
-    fn climate_and_infiltration<const RECORD: bool>(
+    fn climate_and_infiltration<const RECORD: bool, const TRACE: bool>(
         &mut self,
         light: f64,
         budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
     ) {
         for (i, (tile, layers)) in self.terrain.iter().zip(&mut self.state.water).enumerate() {
             let elevation = if self.state.heat.is_some() {
@@ -2084,6 +2167,9 @@ impl World {
                 (0.0, (-humidity_gap * 0.12).min(layers[AIR].depth))
             };
             if evaporation > 0.0 {
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.evaporate(i, evaporation, layers[SURFACE].depth);
+                }
                 let parcel = Water {
                     depth: evaporation,
                     ..Water::default()
@@ -2153,7 +2239,30 @@ impl World {
                 if soil.frozen {
                     let heat = self.state.heat.as_mut().expect("frozen soil requires heat");
                     let (temperature, capacity) = heat.columns[i].soil.pore_heat_node();
-                    let frozen = soil.cells[i].adjust_phase(temperature, capacity);
+                    let cell = &mut soil.cells[i];
+                    let before = if TRACE {
+                        (cell.water.depth, cell.ice_m)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let frozen = cell.adjust_phase(temperature, capacity);
+                    if TRACE && let Some(trace) = &mut trace {
+                        if frozen > 0.0 {
+                            trace.transfer(
+                                (i, TraceStore::Soil),
+                                (i, TraceStore::PoreIce),
+                                frozen,
+                                before.0,
+                            );
+                        } else if frozen < 0.0 {
+                            trace.transfer(
+                                (i, TraceStore::PoreIce),
+                                (i, TraceStore::Soil),
+                                -frozen,
+                                before.1,
+                            );
+                        }
+                    }
                     if RECORD {
                         budget[i].soil_freeze_m += frozen.max(0.0);
                         budget[i].soil_thaw_m += (-frozen).max(0.0);
@@ -2165,7 +2274,22 @@ impl World {
                     .as_mut()
                     .map(|air| &mut air.cells[i].dissolved);
                 let minerals = self.state.karst.as_mut().map(|karst| &mut karst.liquid[i]);
+                let before = if TRACE { soil.water(i).depth } else { 0.0 };
                 let released = soil.cells[i].drain(*tile, layers, gases, minerals);
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.transfer(
+                        (i, TraceStore::Soil),
+                        (i, TraceStore::Ground),
+                        released.recharge.depth,
+                        before,
+                    );
+                    trace.transfer(
+                        (i, TraceStore::Soil),
+                        (i, TraceStore::Surface),
+                        released.overflow.depth,
+                        before - released.recharge.depth,
+                    );
+                }
                 self.state.flux[Flux::Infiltration as usize].add(released.recharge);
                 if RECORD {
                     budget[i].infiltration.add(released.recharge);
@@ -2200,6 +2324,7 @@ impl World {
                             .karst
                             .as_mut()
                             .map(|karst| &mut karst.liquid[i][SURFACE]);
+                        let before = if TRACE { layers[SURFACE].depth } else { 0.0 };
                         let captured = soil.cells[i].capture(
                             depth,
                             capacity,
@@ -2207,11 +2332,27 @@ impl World {
                             gases,
                             minerals,
                         );
+                        if TRACE && let Some(trace) = &mut trace {
+                            trace.transfer(
+                                (i, TraceStore::Surface),
+                                (i, TraceStore::Soil),
+                                captured.depth,
+                                before,
+                            );
+                        }
                         if RECORD {
                             budget[i].soil_capture.add(captured);
                         }
                         continue;
                     }
+                }
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.transfer(
+                        (i, TraceStore::Surface),
+                        (i, TraceStore::Ground),
+                        depth,
+                        layers[SURFACE].depth,
+                    );
                 }
                 let parcel = transfer_vertical(
                     layers,
@@ -2236,6 +2377,14 @@ impl World {
                 let depth = (-tile.permeability * gradient * exchange_area)
                     .min(layers[GROUND].depth * 0.20)
                     * pore_flow;
+                if TRACE && let Some(trace) = &mut trace {
+                    trace.transfer(
+                        (i, TraceStore::Ground),
+                        (i, TraceStore::Surface),
+                        depth,
+                        layers[GROUND].depth,
+                    );
+                }
                 let parcel = transfer_vertical(
                     layers,
                     GROUND,
@@ -2259,20 +2408,28 @@ impl World {
         }
     }
 
-    fn route<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn route<const RECORD: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        trace: Option<&mut MeltwaterTrace>,
+    ) {
         if self.state.weather {
-            self.route_modes::<RECORD, true>(budget);
+            self.route_modes::<RECORD, true, TRACE>(budget, trace);
         } else {
-            self.route_modes::<RECORD, false>(budget);
+            self.route_modes::<RECORD, false, TRACE>(budget, trace);
         }
     }
 
-    fn route_modes<const RECORD: bool, const WEATHER: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn route_modes<const RECORD: bool, const WEATHER: bool, const TRACE: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        trace: Option<&mut MeltwaterTrace>,
+    ) {
         if self.state.karst.is_some() {
             if self.state.geomorphology.is_some() {
-                self.route_fields::<RECORD, true, true, true, WEATHER>(budget);
+                self.route_fields::<RECORD, true, true, true, WEATHER, TRACE>(budget, trace);
             } else {
-                self.route_fields::<RECORD, false, true, true, WEATHER>(budget);
+                self.route_fields::<RECORD, false, true, true, WEATHER, TRACE>(budget, trace);
             }
             return;
         }
@@ -2280,10 +2437,18 @@ impl World {
             self.state.geomorphology.is_some(),
             self.state.atmosphere.is_some(),
         ) {
-            (false, false) => self.route_fields::<RECORD, false, false, false, WEATHER>(budget),
-            (true, false) => self.route_fields::<RECORD, true, false, false, WEATHER>(budget),
-            (false, true) => self.route_fields::<RECORD, false, true, false, WEATHER>(budget),
-            (true, true) => self.route_fields::<RECORD, true, true, false, WEATHER>(budget),
+            (false, false) => {
+                self.route_fields::<RECORD, false, false, false, WEATHER, TRACE>(budget, trace)
+            }
+            (true, false) => {
+                self.route_fields::<RECORD, true, false, false, WEATHER, TRACE>(budget, trace)
+            }
+            (false, true) => {
+                self.route_fields::<RECORD, false, true, false, WEATHER, TRACE>(budget, trace)
+            }
+            (true, true) => {
+                self.route_fields::<RECORD, true, true, false, WEATHER, TRACE>(budget, trace)
+            }
         }
     }
 
@@ -2293,11 +2458,16 @@ impl World {
         const AIR_CHEMISTRY: bool,
         const CARBONATE: bool,
         const WEATHER: bool,
+        const TRACE: bool,
     >(
         &mut self,
         budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
     ) {
         self.previous.copy_from_slice(&self.state.water);
+        if TRACE && let Some(trace) = &mut trace {
+            trace.begin_routing();
+        }
         for ((heads, tile), layers) in self.heads.iter_mut().zip(&self.terrain).zip(&self.previous)
         {
             *heads = [
@@ -2484,6 +2654,17 @@ impl World {
             let depth = flow.abs().min(donor.depth * donor_share);
             if depth > 0.0 {
                 let parcel = donor.parcel(depth);
+                if TRACE && let Some(trace) = &mut trace {
+                    const STORES: [Option<TraceStore>; 4] = [
+                        Some(TraceStore::Surface),
+                        Some(TraceStore::Ground),
+                        None,
+                        Some(TraceStore::Cave),
+                    ];
+                    if let Some((source, target)) = STORES[from.1].zip(STORES[to.1]) {
+                        trace.route((from.0, source), (to.0, target), depth, donor.depth);
+                    }
+                }
                 if l == SURFACE
                     && r == SURFACE
                     && let Some((model, scratch)) = &mut sediment
@@ -3072,7 +3253,7 @@ mod tests {
             world.state.water.fill([Water::default(); 4]);
             world.state.water[channel][SURFACE].depth = storage;
             let mut budget = vec![CellBudget::default(); CELLS];
-            world.route::<true>(&mut budget);
+            world.route::<true, false>(&mut budget, None);
             let sent = budget[bank].surface_south.reverse.depth;
             assert_eq!(sent > 0.0, spills);
             assert!(sent <= 0.00025 + 1e-12);
@@ -3124,7 +3305,7 @@ mod tests {
             world.state.water[center][SURFACE].depth = 0.045;
             let before = world.inventory();
             let mut budgets = vec![CellBudget::default(); CELLS];
-            world.route::<true>(&mut budgets);
+            world.route::<true, false>(&mut budgets, None);
             let after = world.inventory();
             assert!((after.depth - before.depth).abs() < 1e-12);
             assert!((after.salt - before.salt).abs() < 1e-12);
@@ -3153,7 +3334,7 @@ mod tests {
         world.terrain[high_arm].bed = 0.50;
         world.state.water[center][SURFACE].depth = 0.060;
         let mut budgets = vec![CellBudget::default(); CELLS];
-        world.route::<true>(&mut budgets);
+        world.route::<true, false>(&mut budgets, None);
         assert!(world.water()[high_arm][SURFACE].depth > 0.0);
         assert!(world.water()[center][SURFACE].depth >= 0.050 - 1e-12);
         assert!(
@@ -3193,7 +3374,7 @@ mod tests {
         let mut budget = vec![CellBudget::default(); CELLS];
         world.state.water[bank][GROUND] = groundwater;
         world.state.water[channel][SURFACE] = Water::default();
-        world.route::<true>(&mut budget);
+        world.route::<true, false>(&mut budget, None);
         let received = world.water()[channel][SURFACE];
         assert!(received.depth > 0.0);
         assert!((received.salt / received.depth - 0.5).abs() < 1e-12);
@@ -3209,7 +3390,7 @@ mod tests {
         for (ground_depth, surface_depth) in [(0.8, 0.0), (1.6, 1.5)] {
             world.state.water[bank][GROUND].depth = ground_depth;
             world.state.water[channel][SURFACE].depth = surface_depth;
-            world.route::<false>(&mut []);
+            world.route::<false, false>(&mut [], None);
             assert_eq!(world.water()[bank][GROUND].depth, ground_depth);
             assert_eq!(world.water()[channel][SURFACE].depth, surface_depth);
         }
@@ -3241,7 +3422,7 @@ mod tests {
             ..Water::default()
         };
         world.state.water[channel][SURFACE] = Water::default();
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
         assert_eq!(world.water()[channel][SURFACE], Water::default());
 
         let flood = Water {
@@ -3252,7 +3433,7 @@ mod tests {
         world.state.water[channel][SURFACE] = flood;
         let mut budget = vec![CellBudget::default(); CELLS];
         for _ in 0..600 {
-            world.route::<true>(&mut budget);
+            world.route::<true, false>(&mut budget, None);
         }
         let stored = budget[bank].bank_storage_in;
         let after_flood = world.water()[bank][GROUND];
@@ -3265,7 +3446,7 @@ mod tests {
         assert!((after_flood.salt + drained.salt - flood.salt).abs() < 1e-12);
         assert!((after_flood.nutrient + drained.nutrient - flood.nutrient).abs() < 1e-12);
 
-        world.route::<true>(&mut budget);
+        world.route::<true, false>(&mut budget, None);
         let returned = world.water()[channel][SURFACE];
         assert!(returned.depth > 0.0 && returned.depth < stored.depth);
         assert!(returned.salt > 0.0 && returned.nutrient > 0.0);
@@ -3312,7 +3493,7 @@ mod tests {
         };
         world.state.water[b][GROUND] = Water::default();
         let before = world.inventory();
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
         let wet = world.water()[b][GROUND];
         assert!(wet.depth > 0.0 && (wet.salt / wet.depth - 0.5).abs() < 1e-12);
         assert!((world.inventory().depth - before.depth).abs() < 1e-9);
@@ -3321,7 +3502,7 @@ mod tests {
         world.terrain[b].bed += 11.0;
         world.state.water[b][GROUND].salt += 1.0;
         let disconnected = [world.water()[a][GROUND], world.water()[b][GROUND]];
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
         assert_eq!(
             [world.water()[a][GROUND], world.water()[b][GROUND]],
             disconnected
@@ -3411,7 +3592,7 @@ mod tests {
                 salt: 56.0,
                 ..Water::default()
             };
-            world.route::<false>(&mut []);
+            world.route::<false, false>(&mut [], None);
             let a = world.water()[fresh][GROUND];
             let b = world.water()[saline][GROUND];
             assert!((a.depth + b.depth - fresh_depth - 1.6).abs() < 1e-12);
@@ -3663,7 +3844,7 @@ mod tests {
         };
         let before = vapor(&world);
         assert!(world.vapor_drift(center, neighbor).unwrap() < 0.0);
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
         assert!(world.water()[center][AIR].depth > 0.01);
         assert!(world.water()[neighbor][AIR].depth < 0.01);
         assert!((vapor(&world) - before).abs() < 1e-12);
@@ -3720,7 +3901,7 @@ mod tests {
         let salinity = world.water()[sea][SURFACE].salinity();
         let inventory = world.inventory();
         let energy = world.heat_inventory().unwrap();
-        world.advance_ice::<false>(&mut []);
+        world.advance_ice::<false, false>(&mut [], None);
         assert!(world.ice().unwrap().depth(lake) > 0.0);
         assert_eq!(world.ice().unwrap().depth(sea), 0.0);
         assert_eq!(salinity, world.water()[sea][SURFACE].salinity());
@@ -3731,7 +3912,7 @@ mod tests {
             .soil
             .temperatures_k[0] = 280.0;
         let warm_energy = world.heat_inventory().unwrap();
-        world.advance_ice::<false>(&mut []);
+        world.advance_ice::<false, false>(&mut [], None);
         assert!(world.ice().unwrap().depth(lake) < 1e-12);
         assert!((world.heat_inventory().unwrap() - warm_energy).abs() < 0.01);
         assert!((world.inventory().depth - inventory.depth).abs() < 1e-9);
@@ -3834,7 +4015,7 @@ mod tests {
                 tile.storage_for_ground_head(tile.bed + head_above_bed);
             world.state.soil_water.as_mut().unwrap().cells[site].ice_m = ice_m;
             let mut budgets = vec![CellBudget::default(); CELLS];
-            world.climate_and_infiltration::<true>(0.0, &mut budgets);
+            world.climate_and_infiltration::<true, false>(0.0, &mut budgets, None);
             assert_eq!(budgets[site].soil_capture.depth, 0.0);
             assert_eq!(world.soil_water().unwrap().ice(site), ice_m);
             (
@@ -4008,7 +4189,7 @@ mod tests {
                 nutrient: 0.1,
             };
             budget[site] = CellBudget::default();
-            world.route::<true>(&mut budget);
+            world.route::<true, false>(&mut budget, None);
             let exchange = budget[site].cave_ground_exchange;
             assert!(exchange.depth * expected_sign > 0.0);
             assert!(exchange.salt * expected_sign > 0.0);
@@ -4037,7 +4218,7 @@ mod tests {
         let cave_head = world.terrain[cave].cave_head(cave_water.depth).unwrap();
         world.terrain[SPRING_OUTLET].bed = cave_head - 3.0;
         world.state.water[SPRING_OUTLET][SURFACE] = river_water;
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
 
         let (discharge, backflow) = world.spring_exchange_totals();
         assert!(discharge.depth > 0.0);
@@ -4046,7 +4227,7 @@ mod tests {
 
         let river_donor = world.state.water[SPRING_OUTLET][SURFACE];
         world.terrain[SPRING_OUTLET].bed = cave_head + 2.0;
-        world.route::<false>(&mut []);
+        world.route::<false, false>(&mut [], None);
         let (later_discharge, backflow) = world.spring_exchange_totals();
         assert_eq!(later_discharge, discharge);
         assert!(backflow.depth > 0.0);
@@ -4071,7 +4252,7 @@ mod tests {
         let mut gap = head(&world, a) - head(&world, b);
         assert!(gap > 0.0);
         for _ in 0..12 {
-            world.route::<false>(&mut []);
+            world.route::<false, false>(&mut [], None);
             let next = head(&world, a) - head(&world, b);
             assert!(next >= 0.0 && next < gap);
             gap = next;
@@ -4086,8 +4267,8 @@ mod tests {
     fn sunlight_increases_evaporation_without_carrying_salt() {
         let mut day = World::new(0, false);
         let mut night = World::new(0, false);
-        day.climate_and_infiltration::<false>(1.0, &mut []);
-        night.climate_and_infiltration::<false>(0.0, &mut []);
+        day.climate_and_infiltration::<false, false>(1.0, &mut [], None);
+        night.climate_and_infiltration::<false, false>(0.0, &mut [], None);
 
         let day_flux = day.state.flux[Flux::Evaporation as usize];
         let night_flux = night.state.flux[Flux::Evaporation as usize];
@@ -4267,7 +4448,7 @@ mod tests {
             let water_before = world.inventory().depth;
             let heat_before = world.heat_inventory().unwrap();
             let mut budget = vec![CellBudget::default(); CELLS];
-            world.climate_and_infiltration::<true>(0.5, &mut budget);
+            world.climate_and_infiltration::<true, false>(0.5, &mut budget, None);
             assert!((world.inventory().depth - water_before).abs() < 1e-8);
             let heat = world.heat().unwrap();
             let error = world.heat_inventory().unwrap() - heat_before - heat.external_j_m2;
@@ -4304,7 +4485,7 @@ mod tests {
             };
             let before = world.inventory();
             let soil = world.geomorphology().unwrap().inventory();
-            world.advance_slopes::<false>(&mut []);
+            world.advance_slopes::<false, false>(&mut [], None);
             let after = world.inventory();
             assert!((after.depth - before.depth).abs() < 1e-9);
             assert!((after.salt - before.salt).abs() < 1e-9);
@@ -4355,7 +4536,7 @@ mod tests {
                 .collect();
             let initial = world.inventory();
             let atmospheric_inventory = world.atmosphere().unwrap().inventory();
-            world.advance_slopes::<true>(&mut budget);
+            world.advance_slopes::<true, false>(&mut budget, None);
             for (record, &stores) in budget.iter_mut().zip(world.water()) {
                 record.final_water = stores;
                 assert_eq!(record.balance_error(), [Water::default(); 4]);
@@ -4488,8 +4669,8 @@ mod tests {
         let initial_solids = sediment.inventory();
         let initial_water = blocked.inventory();
         for _ in 0..160 {
-            open.route::<false>(&mut []);
-            blocked.route::<false>(&mut []);
+            open.route::<false, false>(&mut [], None);
+            blocked.route::<false, false>(&mut [], None);
         }
 
         assert!(open.water()[pond][SURFACE].depth < 0.075);
@@ -4505,7 +4686,7 @@ mod tests {
         blocked.terrain[outlet].bed -= removed;
         let downstream_before = blocked.water()[downstream][SURFACE];
         for _ in 0..320 {
-            blocked.route::<false>(&mut []);
+            blocked.route::<false, false>(&mut [], None);
         }
         let downstream_after = blocked.water()[downstream][SURFACE];
         assert!(blocked.water()[pond][SURFACE].depth < 0.075);
@@ -4560,9 +4741,9 @@ mod tests {
         let water = loose.inventory();
         let solids = loose.geomorphology().unwrap().inventory();
         for _ in 0..2400 {
-            loose.route::<false>(&mut []);
-            reference.route::<false>(&mut []);
-            quiet.route::<false>(&mut []);
+            loose.route::<false, false>(&mut [], None);
+            reference.route::<false, false>(&mut [], None);
+            quiet.route::<false, false>(&mut [], None);
         }
         assert!((quiet.terrain()[sill].bed - 0.36).abs() < 1e-12);
         assert!(loose.terrain()[sill].bed < reference.terrain()[sill].bed - 0.05);
@@ -4680,7 +4861,7 @@ mod tests {
             for (a, b) in [(deep, shallow), (shallow, deep)] {
                 world.state.water[cell][SURFACE] = a;
                 world.state.water[neighbor][SURFACE] = b;
-                world.route::<true>(&mut budget);
+                world.route::<true, false>(&mut budget, None);
             }
             let (crossed, unused) = if neighbor == cell + 1 {
                 (&budget[cell].surface_east, &budget[cell].surface_south)
