@@ -20,6 +20,7 @@
 - The `--snowmelt-series` inspector follows water from an existing snowpack through runoff, ice, soil, groundwater, and caves during a read-only replay.
 - Snowmelt reports count first groundwater arrival once per volume of tagged water, with a separate breakdown for arrival through shallow soil.
 - The `--precipitation-trace-series` inspector traces rain, snow, or both from upper-air arrivals in a selected area and tick window.
+- `--observe-precipitation` saves each cell's latest rain and snow arrivals. The native viewer can show the measured precipitation on the surface map.
 
 ## 1.0.0
 

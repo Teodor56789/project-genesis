@@ -67,6 +67,7 @@ const SNOW_INSULATION_FLAG: u64 = 1 << 30;
 const FALLING_SNOW_FLAG: u64 = 1 << 31;
 const FINITE_SNOW_FLIGHT_FLAG: u64 = 1 << 32;
 const FROZEN_SOIL_FLAG: u64 = 1 << 33;
+const PRECIPITATION_SAMPLE_FLAG: u64 = 1 << 34;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -430,6 +431,16 @@ fn encode(state: &State) -> Vec<u8> {
                     FROZEN_SOIL_FLAG
                 } else {
                     0
+                }
+                | if state
+                    .heat
+                    .as_ref()
+                    .and_then(Heat::ground_precipitation_m)
+                    .is_some()
+                {
+                    PRECIPITATION_SAMPLE_FLAG
+                } else {
+                    0
                 },
         );
         if custom_width {
@@ -653,6 +664,14 @@ fn encode(state: &State) -> Vec<u8> {
                 put_integer(&mut bytes, depth.to_bits());
             }
         }
+        if let Some(samples) = heat.ground_precipitation_m() {
+            for &[rain, snow] in samples {
+                put_integer(
+                    &mut bytes,
+                    u64::from(rain.to_bits()) | (u64::from(snow.to_bits()) << 32),
+                );
+            }
+        }
     }
     if let Some(ice) = &state.ice {
         for amount in [ice.frozen_m, ice.melted_m] {
@@ -867,6 +886,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let falling_snow = flags & FALLING_SNOW_FLAG != 0;
     let finite_snow_flight = flags & FINITE_SNOW_FLIGHT_FLAG != 0;
     let frozen_soil = flags & FROZEN_SOIL_FLAG != 0;
+    let precipitation_sample = flags & PRECIPITATION_SAMPLE_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -898,7 +918,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | SNOW_INSULATION_FLAG
         | FALLING_SNOW_FLAG
         | FINITE_SNOW_FLIGHT_FLAG
-        | FROZEN_SOIL_FLAG;
+        | FROZEN_SOIL_FLAG
+        | PRECIPITATION_SAMPLE_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -955,6 +976,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (falling_snow && !(snowpack && warm_clouds))
         || (finite_snow_flight && !(falling_snow && finite_rain_evaporation))
         || (frozen_soil && !(soil_recharge && thermal_enabled))
+        || (precipitation_sample && !(upper_air && thermal_enabled))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1411,6 +1433,28 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                 Some(
                     (0..CELLS)
                         .map(|_| finite_nonnegative(&mut input))
+                        .collect::<io::Result<Vec<_>>>()?,
+                )
+            } else {
+                None
+            },
+            ground_precipitation_m: if precipitation_sample {
+                Some(
+                    (0..CELLS)
+                        .map(|_| {
+                            let bits = integer(&mut input)?;
+                            let sample = [
+                                f32::from_bits(bits as u32),
+                                f32::from_bits((bits >> 32) as u32),
+                            ];
+                            if sample
+                                .into_iter()
+                                .any(|depth| !depth.is_finite() || depth < 0.0)
+                            {
+                                return Err(invalid("invalid ground precipitation sample"));
+                            }
+                            Ok(sample)
+                        })
                         .collect::<io::Result<Vec<_>>>()?,
                 )
             } else {
@@ -2557,6 +2601,47 @@ mod tests {
     }
 
     #[test]
+    fn precipitation_sample_matches_ground_flux_and_resumes_exactly() {
+        use crate::world::index;
+
+        let cold = controlled_cold_cloud(true);
+        let mut observed = cold.state().clone();
+        observed.heat.as_mut().unwrap().ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
+        let mut observed = World::from_state(observed);
+        let mut control = cold;
+        observed.step();
+        observed.step();
+        control.step();
+        control.step();
+        let cell = index(5, 20);
+        let observed_at_save = observed.heat().unwrap().ground_precipitation_m().unwrap();
+        assert!(observed_at_save[cell][1] > 0.0);
+        let saved = encode(observed.state());
+        let mut resumed = decode(&saved).unwrap();
+        assert_eq!(
+            resumed.heat().unwrap().ground_precipitation_m().unwrap(),
+            observed_at_save
+        );
+        for _ in 0..7 {
+            observed.step();
+            resumed.step();
+            control.step();
+        }
+        assert_eq!(encode(resumed.state()), encode(observed.state()));
+        let mut restored = resumed.state().clone();
+        restored.heat.as_mut().unwrap().ground_precipitation_m = None;
+        assert_eq!(encode(&restored), encode(control.state()));
+    }
+
+    #[test]
+    fn precipitation_sample_checkpoint_rejects_nonfinite_depth() {
+        let mut state = controlled_cold_cloud(false).state().clone();
+        state.heat.as_mut().unwrap().ground_precipitation_m = Some(vec![[0.0, f32::NAN]; CELLS]);
+        let err = decode(&encode(&state)).err().unwrap();
+        assert_eq!(err.to_string(), "invalid ground precipitation sample");
+    }
+
+    #[test]
     fn precipitation_trace_uses_the_ground_arrival_tick() {
         use crate::meltwater::{MeltwaterTrace, PrecipitationPhase};
 
@@ -2709,6 +2794,7 @@ mod tests {
             snow_insulation: true,
             falling_snow: true,
             finite_snow_flight: true,
+            observe_precipitation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,
             karst: true,
@@ -2742,6 +2828,7 @@ mod tests {
         assert!(restarted.snow().unwrap().has_insulation());
         assert!(restarted.snow().unwrap().falling_snow);
         assert!(restarted.heat().unwrap().snow_in_transit_m().is_some());
+        assert!(restarted.heat().unwrap().ground_precipitation_m().is_some());
         for _ in 0..512 {
             assert_eq!(world.light(), restarted.light());
             world.step();

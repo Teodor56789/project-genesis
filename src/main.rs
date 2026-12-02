@@ -75,6 +75,7 @@ Run options
   --snow-insulation     Slow heat exchange through ground snow cover (new/bench)
   --falling-snow        Form, melt and sublimate snow before it reaches the ground (new/bench)
   --finite-snow-flight  Limit snow exchange rates and let solid snow fall across ticks (new/bench)
+  --observe-precipitation  Save upper-air rain and snow arrivals from the last tick (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
@@ -344,6 +345,10 @@ impl Options {
             }
             if name == "--upper-air" && mode != "resume" {
                 options.processes.upper_air = true;
+                continue;
+            }
+            if name == "--observe-precipitation" && mode != "resume" {
+                options.processes.observe_precipitation = true;
                 continue;
             }
             if name == "--rain-recycling" && mode != "resume" {

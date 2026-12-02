@@ -70,6 +70,67 @@ pub struct SceneMeshes {
     pub visible_surface: VisibleSurface,
 }
 
+/// A fixed map overlay of ground arrivals during the last saved interval.
+pub fn precipitation_layer(world: &World, sample: &[[f32; 2]]) -> Option<Mesh> {
+    let geometry = precipitation_geometry(world, sample);
+    (!geometry.indices.is_empty()).then(|| geometry.mesh())
+}
+
+fn precipitation_geometry(world: &World, sample: &[[f32; 2]]) -> Geometry {
+    let mut geometry = Geometry::default();
+    for (cell, ((tile, stores), &[rain, snow])) in world
+        .terrain()
+        .iter()
+        .zip(world.water())
+        .zip(sample)
+        .enumerate()
+    {
+        if rain == 0.0 && snow == 0.0 {
+            continue;
+        }
+        let water = tile.surface_depth(stores[SURFACE].depth);
+        let ice = world.ice().map_or(0.0, |ice| ice.depth(cell));
+        let center = point(
+            (cell % WIDTH) as f32 + 0.5,
+            (cell / WIDTH) as f32 + 0.5,
+            tile.bed + water + ice,
+        ) + Vec3::Y * 0.48;
+        if rain > 0.0 {
+            let size = precipitation_symbol_size(rain);
+            let origin = center + Vec3::X * if snow > 0.0 { -0.22 } else { 0.0 };
+            let narrow = Vec3::X * (size * 0.23);
+            let slant = Vec3::new(size * 0.42, 0.0, -size);
+            geometry.face(
+                &[
+                    origin - slant - narrow,
+                    origin + slant - narrow,
+                    origin + slant + narrow,
+                    origin - slant + narrow,
+                ],
+                color(0.18, 0.70, 1.0),
+            );
+        }
+        if snow > 0.0 {
+            let size = precipitation_symbol_size(snow) * 0.80;
+            let origin = center + Vec3::X * if rain > 0.0 { 0.22 } else { 0.0 };
+            geometry.face(
+                &[
+                    origin - Vec3::X * size,
+                    origin - Vec3::Z * size,
+                    origin + Vec3::X * size,
+                    origin + Vec3::Z * size,
+                ],
+                color(0.96, 0.98, 1.0),
+            );
+        }
+    }
+    geometry
+}
+
+fn precipitation_symbol_size(depth: f32) -> f32 {
+    0.13 + 0.19 * (depth / 0.002).sqrt().min(1.0)
+}
+
 pub fn build(world: &World, cutaway: bool) -> SceneMeshes {
     let mut land = Geometry::default();
     let mut water = Geometry::default();
@@ -433,6 +494,35 @@ fn water_color(salinity: f64, depth: f64, suspended: f64) -> LinearRgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precipitation_overlay_uses_at_most_two_distinct_marks_per_cell() {
+        let world = World::new(42, false);
+        let mut sample = vec![[0.0, 0.0]; WIDTH * HEIGHT];
+        assert!(precipitation_layer(&world, &sample).is_none());
+
+        let cell = index(5, 15);
+        sample[cell] = [0.0002, 0.0003];
+        let mixed = precipitation_geometry(&world, &sample);
+        assert_eq!(mixed.positions.len(), 8);
+        assert_eq!(mixed.indices.len(), 12);
+        assert_ne!(mixed.colors[0], mixed.colors[4]);
+        assert!(
+            mixed.positions[..4]
+                .iter()
+                .all(|position| position[0] < -26.5)
+        );
+        assert!(
+            mixed.positions[4..]
+                .iter()
+                .all(|position| position[0] > -26.5)
+        );
+
+        sample[cell][1] = 0.0;
+        let rain_only = precipitation_geometry(&world, &sample);
+        assert_eq!(rain_only.positions.len(), 4);
+        assert_eq!(rain_only.colors, mixed.colors[..4]);
+    }
 
     #[test]
     fn suspended_sediment_tints_the_same_water_depth_and_salinity() {

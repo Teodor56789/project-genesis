@@ -153,6 +153,7 @@ pub struct Heat {
     pub(crate) upper_vapor_m: Option<Vec<f64>>,
     pub(crate) clouds: Option<Vec<UpperCloud>>,
     pub(crate) snow_in_transit_m: Option<Vec<f64>>,
+    pub(crate) ground_precipitation_m: Option<Vec<[f32; 2]>>,
     pub(crate) cloud_shading: bool,
     pub(crate) cloud_infrared: bool,
     pub(crate) regional_air: Option<RegionalAir>,
@@ -195,6 +196,7 @@ impl Heat {
             upper_vapor_m: upper_air.then(|| vec![0.0; CELLS]),
             clouds: None,
             snow_in_transit_m: None,
+            ground_precipitation_m: None,
             cloud_shading: false,
             cloud_infrared: false,
             regional_air: None,
@@ -283,6 +285,11 @@ impl Heat {
 
     pub fn snow_in_transit_m(&self) -> Option<&[f64]> {
         self.snow_in_transit_m.as_deref()
+    }
+
+    /// Liquid rain and solid snow water equivalent at each cell in the last completed tick.
+    pub fn ground_precipitation_m(&self) -> Option<&[[f32; 2]]> {
+        self.ground_precipitation_m.as_deref()
     }
 
     pub fn has_rain_recycling(&self) -> bool {
@@ -537,6 +544,9 @@ impl Heat {
                 (liquid_at_ground - snowfall, snowfall)
             };
             stores[SURFACE].depth += ground_rain;
+            if let Some(samples) = &mut self.ground_precipitation_m {
+                samples[i] = [ground_rain as f32, snowfall as f32];
+            }
             if TRACE && let Some(trace) = &mut trace {
                 trace.receive_ground_precipitation(i, ground_rain, snowfall);
             }

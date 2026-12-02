@@ -1018,6 +1018,10 @@ fn csv(world: &World) -> io::Result<()> {
     if soil_ice {
         write!(out, ",soil_ice_water_equivalent_m")?;
     }
+    let precipitation = world.heat().and_then(|heat| heat.ground_precipitation_m());
+    if precipitation.is_some() {
+        write!(out, ",last_tick_rain_m,last_tick_snow_water_equivalent_m")?;
+    }
     writeln!(out)?;
     let mut by_cell = [None; WIDTH * HEIGHT];
     for organism in world.population() {
@@ -1257,6 +1261,10 @@ fn csv(world: &World) -> io::Result<()> {
             if soil_ice {
                 write!(out, ",{:.12e}", soil.ice(i))?;
             }
+        }
+        if let Some(sample) = precipitation {
+            let [rain, snow] = sample[i];
+            write!(out, ",{rain:.9e},{snow:.9e}")?;
         }
         writeln!(out)?;
     }

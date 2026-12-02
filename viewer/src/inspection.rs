@@ -193,6 +193,16 @@ pub fn update(
             snow.depth(cell) * 1_000.0
         ));
     }
+    if let Some(&[rain, snow]) = snapshot.precipitation().and_then(|sample| sample.get(cell)) {
+        text.0.push_str(&format!(
+            "\nCloud precipitation · last {} min\nRain {:.3} mm | Snow {:.3} mm water equiv.",
+            genesis_engine::world::MINUTES_PER_TICK,
+            rain * 1_000.0,
+            snow * 1_000.0,
+        ));
+    } else if view.precipitation {
+        text.0.push_str("\nNo precipitation sample");
+    }
     if let Some(soil) = world.soil_water() {
         let water = soil.water(cell);
         text.0.push_str(&format!(

@@ -652,6 +652,7 @@ pub struct Processes {
     pub weather: bool,
     pub thermal_condensation: bool,
     pub upper_air: bool,
+    pub observe_precipitation: bool,
     pub rain_recycling: bool,
     pub finite_rain_evaporation: bool,
     pub karst: bool,
@@ -962,7 +963,7 @@ impl World {
         let air_circulation = processes.air_circulation || warm_clouds;
         let rain_recycling =
             processes.rain_recycling || air_circulation || processes.finite_rain_evaporation;
-        let upper_air = processes.upper_air || rain_recycling;
+        let upper_air = processes.upper_air || rain_recycling || processes.observe_precipitation;
         let air_gas_transport = processes.air_gas_transport || air_circulation;
         let air_heat_transport = processes.air_heat_transport || air_gas_transport;
         let air_momentum = processes.air_momentum || air_heat_transport;
@@ -1220,6 +1221,9 @@ impl World {
                 processes.finite_rain_evaporation || processes.finite_snow_flight;
             if processes.finite_snow_flight {
                 heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
+            }
+            if processes.observe_precipitation {
+                heat.ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
             }
             if regional_air {
                 let humidity = processes.regional_air_humidity_percent.unwrap_or(50);

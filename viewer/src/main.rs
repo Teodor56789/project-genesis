@@ -24,7 +24,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use genesis_engine::checkpoint;
 use genesis_engine::world::{TICKS_PER_DAY, World as SimWorld};
 
-const USAGE: &str = "Usage: genesis-viewer [checkpoint] [--vulkan | --dx12] [--static] [--engine <path>] [--world-dir <path>] [--screenshot <bmp>]";
+const USAGE: &str = "Usage: genesis-viewer [checkpoint] [--vulkan | --dx12] [--static] [--precipitation] [--engine <path>] [--world-dir <path>] [--screenshot <bmp>]";
 const SKY: Color = Color::srgb(0.15, 0.23, 0.26);
 
 #[derive(Default)]
@@ -32,6 +32,7 @@ struct Options {
     path: Option<PathBuf>,
     backend: Option<Backends>,
     static_snapshot: bool,
+    precipitation: bool,
     engine: Option<PathBuf>,
     world_dir: Option<PathBuf>,
     screenshot: Option<PathBuf>,
@@ -52,6 +53,7 @@ impl Options {
                     });
                 }
                 Some("--static") => options.static_snapshot = true,
+                Some("--precipitation") => options.precipitation = true,
                 Some("--engine" | "--world-dir" | "--screenshot") => {
                     let path = args
                         .next()
@@ -91,11 +93,21 @@ struct Snapshot {
     needs_initial_load: bool,
 }
 
+impl Snapshot {
+    fn precipitation(&self) -> Option<&[[f32; 2]]> {
+        if self.needs_initial_load || self.unavailable || self.open_error || self.world.tick() == 0 {
+            return None;
+        }
+        self.world.heat()?.ground_precipitation_m()
+    }
+}
+
 #[derive(Resource, Default)]
 struct View {
     cave: bool,
     life: bool,
     saved_light: bool,
+    precipitation: bool,
 }
 
 #[derive(Component)]
@@ -103,6 +115,7 @@ enum Layer {
     Land,
     Water,
     Life,
+    Precipitation,
 }
 
 #[derive(Component)]
@@ -207,7 +220,10 @@ fn run() -> Result<AppExit, String> {
         needs_initial_load: false,
     })
     .insert_resource(worker)
-    .init_resource::<View>()
+    .insert_resource(View {
+        precipitation: options.precipitation,
+        ..default()
+    })
     .init_resource::<inspection::VisibleSurface>()
     .init_resource::<inspection::Selection>()
     .add_systems(Startup, (setup, worker::setup, inspection::setup))
@@ -278,6 +294,16 @@ fn setup(
         Visibility::Hidden,
     ));
     commands.spawn((
+        Layer::Precipitation,
+        Mesh3d::default(),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            unlit: true,
+            cull_mode: None,
+            ..default()
+        })),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
         Node {
             position_type: PositionType::Absolute,
             top: px(18),
@@ -295,7 +321,7 @@ fn setup(
     commands.spawn((
         Node { position_type: PositionType::Absolute, bottom: px(18), left: px(20), max_width: percent(94), padding: UiRect::axes(px(14), px(9)), border_radius: BorderRadius::all(px(8)), ..default() },
         BackgroundColor(Color::srgba(0.035, 0.07, 0.085, 0.92)),
-        Text::new("Click to inspect  |  Drag to orbit  |  Right-drag to pan  |  Scroll to zoom\nR Reset  |  C Cave  |  L Life  |  T Saved lighting  |  Drop a .genesis file to open"),
+        Text::new("Click to inspect  |  Drag to orbit  |  Right-drag to pan  |  Scroll to zoom\nR Reset  |  C Cave  |  L Life  |  T Saved lighting  |  P Precipitation  |  Drop a .genesis file to open"),
         TextFont::from_font_size(14.0),
         TextColor(Color::srgb(0.86, 0.92, 0.85)),
     ));
@@ -439,6 +465,9 @@ fn controls(
     if keys.just_pressed(KeyCode::KeyT) {
         view.saved_light = !view.saved_light;
     }
+    if keys.just_pressed(KeyCode::KeyP) {
+        view.precipitation = !view.precipitation;
+    }
 }
 
 fn update_layers(
@@ -456,11 +485,20 @@ fn update_layers(
     let land = Some(meshes.add(new.land));
     let water = new.water.map(|mesh| meshes.add(mesh));
     let life = new.life.map(|mesh| meshes.add(mesh));
+    let precipitation = if view.precipitation && !view.cave {
+        snapshot
+            .precipitation()
+            .and_then(|sample| terrain::precipitation_layer(&snapshot.world, sample))
+            .map(|mesh| meshes.add(mesh))
+    } else {
+        None
+    };
     for (layer, mut mesh, mut visible) in &mut layers {
         let (handle, show) = match layer {
             Layer::Land => (&land, true),
             Layer::Water => (&water, true),
             Layer::Life => (&life, view.life),
+            Layer::Precipitation => (&precipitation, true),
         };
         mesh.0 = handle.clone().unwrap_or_default();
         *visible = if show && handle.is_some() {
@@ -532,7 +570,7 @@ fn update_status(
     };
     window.title = format!("Genesis · Watershed · Tick {tick}");
     label.0 = format!(
-        "{mode}  |  Day {}  |  Tick {tick}  |  {} living{}{}{}",
+        "{mode}  |  Day {}  |  Tick {tick}  |  {} living{}{}{}{}",
         tick / TICKS_PER_DAY,
         snapshot.world.population().len(),
         if snapshot.world.has_root_stability() {
@@ -545,6 +583,17 @@ fn update_status(
             "  |  Saved lighting"
         } else {
             ""
+        },
+        if !view.precipitation || view.cave {
+            ""
+        } else if let Some(sample) = snapshot.precipitation() {
+            if sample.iter().flatten().any(|&depth| depth > 0.0) {
+                "  |  Last interval: blue rain, white snow"
+            } else {
+                "  |  Last interval: dry"
+            }
+        } else {
+            "  |  No precipitation sample"
         }
     );
 }

@@ -45,6 +45,8 @@ The viewer shades land with surface texture and visible strata along exposed edg
 
 Use `--screenshot preview.bmp` with a checkpoint path to capture the opening view into a new file and close the viewer. Use `--static` to hold that snapshot for the capture.
 
+Found a world with **--observe-precipitation** to save the rain and snow that reached the ground from upper air in the last completed tick. Combine it with **--finite-snow-flight** to observe the falling-snow model. Open the save in the viewer and press **P**, or launch with **--precipitation**, to show the precipitation layer. Click a cell to see the amounts in millimetres of water equivalent. The values come from the saved simulation tick. The snapshot CSV includes the same observations in metres of water equivalent.
+
 The viewer uses automatic graphics adapter selection. Pass `--vulkan` or `--dx12` to exercise a specific graphics API. The renderer logs its active adapter at startup. Hardware support depends on the OS, graphics API and driver. There is no vendor check in the viewer or CPU simulation.
 
 The Windows verification script exercises both backends by default. It checks that each viewer reopens the latest local world and advances with the worker's saves, then checks that the worker keeps running after the window closes. Use `-Backend vulkan` or `-Backend dx12` to exercise one backend. Both passed on the RX 9060 XT. Other machines still need runtime testing.
