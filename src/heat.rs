@@ -1,6 +1,7 @@
 //! Surface, soil and lower-air enthalpy at the watershed scale.
 
 use crate::air_motion::AirMotion;
+use crate::meltwater::MeltwaterTrace;
 use crate::snow::{FREEZING_K, FUSION_J_M3, Snow, freeze_precipitation};
 use crate::soil_heat::{Boundary, LONGWAVE_EMISSIVITY, STEFAN_BOLTZMANN, Soil};
 use crate::world::{AIR, CELLS, CellBudget, HEIGHT, MINUTES_PER_TICK, SURFACE, Tile, WIDTH, Water};
@@ -422,13 +423,14 @@ impl Heat {
         }
     }
 
-    pub(crate) fn advance_upper_air<const RECORD: bool>(
+    pub(crate) fn advance_upper_air<const RECORD: bool, const TRACE: bool>(
         &mut self,
         water: &mut [[Water; 4]],
         before: &mut [f64; CELLS],
         circulation: Option<&AirMotion>,
         mut snow: Option<&mut Snow>,
         budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
     ) -> f64 {
         let Some(upper) = &mut self.upper_vapor_m else {
             return 0.0;
@@ -535,6 +537,9 @@ impl Heat {
                 (liquid_at_ground - snowfall, snowfall)
             };
             stores[SURFACE].depth += ground_rain;
+            if TRACE && let Some(trace) = &mut trace {
+                trace.receive_ground_precipitation(i, ground_rain, snowfall);
+            }
             let ground_total = if falling_snow {
                 ground_rain + snowfall
             } else {

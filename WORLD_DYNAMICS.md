@@ -24,6 +24,7 @@ Today the watershed includes elevation, water depth, river, freshwater lake, sal
 - [ ] Extend the experimental `--frozen-soil` model across soil layers and textures. The shallow store exchanges latent heat with one soil node and pore ice slows vertical flow. Validate winter recharge, spring runoff, freeze–thaw damage and isolated frost layers across terrains.
 - [x] Trace water from a selected patch of snow through the simulated liquid and frozen stores. Close the tag ledger and verify that observing the run leaves the same ending checkpoint bytes. Count evaporation and offshore export as first exits.
 - [x] Track first groundwater arrival of tagged snowmelt and the portion delivered by shallow soil. Reconcile arrival, remaining water, and exits before arrival against the original tag.
+- [x] Trace storm precipitation by phase in a selected area and arrival window. Reconcile ground arrivals with the cloud and in-flight budgets and follow the tagged water into runoff and groundwater.
 - [x] Locate daily bank seepage and recharge by cell and reconcile both sides of each transfer across terrain seeds.
 - [x] Measure daily discharge across surface channel sections. Record both directions of flow and the salt they carry. Verify opposing flows, section totals, and replay without changing the checkpoint.
 - [x] Report cave-spring discharge and backflow separately from surface river flow. Verify transfer direction, dissolved material, interval totals, and read-only replay.

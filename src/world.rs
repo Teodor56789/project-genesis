@@ -1604,7 +1604,7 @@ impl World {
         self.advance::<false, true>(&mut [], events);
     }
 
-    /// Replay one day, observing a tracer seeded from this world's snowpack.
+    /// Replay one day with a water tracer initialized for this world.
     /// Returns false if the world uses vegetation or cannot advance a full day.
     pub fn advance_meltwater_day(&mut self, trace: &mut MeltwaterTrace) -> bool {
         if self.vegetation().is_some() || self.tick().checked_add(TICKS_PER_DAY).is_none() {
@@ -1714,12 +1714,20 @@ impl World {
                     .air_motion
                     .as_ref()
                     .filter(|air| air.circulates_vapor());
-                let rain = heat.advance_upper_air::<RECORD>(
+                let precipitation_trace = if TRACE {
+                    trace
+                        .as_deref_mut()
+                        .filter(|trace| trace.accepts_upper_precipitation(self.state.tick))
+                } else {
+                    None
+                };
+                let rain = heat.advance_upper_air::<RECORD, TRACE>(
                     &mut self.state.water,
                     scratch,
                     circulation,
                     self.state.snow.as_mut(),
                     budget,
+                    precipitation_trace,
                 );
                 self.state.flux[Flux::Rain as usize].depth += rain;
             }

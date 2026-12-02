@@ -1,6 +1,6 @@
-//! A passive diagnostic tag for the snow already on the ground at a saved tick.
+//! Passive diagnostic tags for existing snow and cloud precipitation reaching the ground.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::world::{CELLS, HEIGHT, WIDTH, World, index};
 
@@ -17,6 +17,20 @@ pub enum TraceStore {
     Cave,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecipitationPhase {
+    Rain,
+    Snow,
+    Both,
+}
+
+struct UpperPrecipitationSource {
+    x: RangeInclusive<usize>,
+    y: RangeInclusive<usize>,
+    ticks: Range<u64>,
+    phase: PrecipitationPhase,
+}
+
 type Location = (usize, TraceStore);
 
 #[derive(Clone, Copy, Default)]
@@ -26,6 +40,13 @@ struct TaggedWater {
 }
 
 impl TaggedWater {
+    fn unvisited(depth_m: f64) -> Self {
+        Self {
+            depth_m,
+            waiting_m: depth_m,
+        }
+    }
+
     fn parcel(self, depth: f64, donor_depth: f64) -> Self {
         if self.depth_m == 0.0 || donor_depth <= 0.0 {
             return Self::default();
@@ -59,6 +80,10 @@ pub struct MeltwaterTotals {
     /// Current stock in each store, indexed by `TraceStore as usize`.
     pub stores_m: [f64; STORES],
     pub initial_m: f64,
+    /// Cumulative cloud-origin liquid precipitation admitted at the ground.
+    pub input_rain_m: f64,
+    /// Cumulative cloud-origin solid precipitation admitted to ground snow.
+    pub input_snow_m: f64,
     /// Cumulative first exit to atmospheric vapor.
     pub evaporated_m: f64,
     /// Cumulative first exit across the offshore boundary.
@@ -83,7 +108,10 @@ pub struct MeltwaterTotals {
 pub struct MeltwaterTrace {
     tagged: Vec<[TaggedWater; STORES]>,
     prior: Vec<[TaggedWater; STORES]>,
+    upper_precipitation: Option<UpperPrecipitationSource>,
     initial_m: f64,
+    input_rain_m: f64,
+    input_snow_m: f64,
     evaporated_m: f64,
     offshore_m: f64,
     soil_recharge_m: f64,
@@ -100,14 +128,51 @@ impl MeltwaterTrace {
         x: RangeInclusive<usize>,
         y: RangeInclusive<usize>,
     ) -> Option<Self> {
-        if x.is_empty() || y.is_empty() || *x.end() >= WIDTH || *y.end() >= HEIGHT {
+        if !valid_source_area(&x, &y) {
             return None;
         }
         let snow = world.snow()?;
-        let mut trace = Self {
+        let mut trace = Self::empty(None);
+        for row in y {
+            for col in x.clone() {
+                let cell = index(col, row);
+                let depth = snow.depth(cell);
+                trace.tagged[cell][TraceStore::Snow as usize] = TaggedWater::unvisited(depth);
+                trace.initial_m += depth;
+            }
+        }
+        Some(trace)
+    }
+
+    /// Tag cloud precipitation at ground arrival in the rectangle during ticks `[start, end)`.
+    pub fn from_upper_precipitation(
+        world: &World,
+        x: RangeInclusive<usize>,
+        y: RangeInclusive<usize>,
+        start_tick: u64,
+        end_tick: u64,
+        phase: PrecipitationPhase,
+    ) -> Option<Self> {
+        if !valid_source_area(&x, &y) || start_tick < world.tick() || end_tick <= start_tick {
+            return None;
+        }
+        world.heat()?.upper_vapor_m()?;
+        Some(Self::empty(Some(UpperPrecipitationSource {
+            x,
+            y,
+            ticks: start_tick..end_tick,
+            phase,
+        })))
+    }
+
+    fn empty(upper_precipitation: Option<UpperPrecipitationSource>) -> Self {
+        Self {
             tagged: vec![[TaggedWater::default(); STORES]; CELLS],
             prior: vec![[TaggedWater::default(); STORES]; CELLS],
+            upper_precipitation,
             initial_m: 0.0,
+            input_rain_m: 0.0,
+            input_snow_m: 0.0,
             evaporated_m: 0.0,
             offshore_m: 0.0,
             soil_recharge_m: 0.0,
@@ -115,19 +180,36 @@ impl MeltwaterTrace {
             first_groundwater_m: 0.0,
             first_groundwater_via_soil_m: 0.0,
             first_groundwater_exit_m: 0.0,
-        };
-        for row in y {
-            for col in x.clone() {
-                let cell = index(col, row);
-                let depth = snow.depth(cell);
-                trace.tagged[cell][TraceStore::Snow as usize] = TaggedWater {
-                    depth_m: depth,
-                    waiting_m: depth,
-                };
-                trace.initial_m += depth;
-            }
         }
-        Some(trace)
+    }
+
+    pub(crate) fn accepts_upper_precipitation(&self, tick: u64) -> bool {
+        self.upper_precipitation
+            .as_ref()
+            .is_some_and(|source| source.ticks.contains(&tick))
+    }
+
+    pub(crate) fn receive_ground_precipitation(&mut self, cell: usize, rain_m: f64, snow_m: f64) {
+        let Some(source) = &self.upper_precipitation else {
+            return;
+        };
+        if !source.x.contains(&(cell % WIDTH)) || !source.y.contains(&(cell / WIDTH)) {
+            return;
+        }
+        if matches!(
+            source.phase,
+            PrecipitationPhase::Rain | PrecipitationPhase::Both
+        ) {
+            self.tagged[cell][TraceStore::Surface as usize].add(TaggedWater::unvisited(rain_m));
+            self.input_rain_m += rain_m;
+        }
+        if matches!(
+            source.phase,
+            PrecipitationPhase::Snow | PrecipitationPhase::Both
+        ) {
+            self.tagged[cell][TraceStore::Snow as usize].add(TaggedWater::unvisited(snow_m));
+            self.input_snow_m += snow_m;
+        }
     }
 
     pub fn totals(&self) -> MeltwaterTotals {
@@ -139,15 +221,18 @@ impl MeltwaterTrace {
                 waiting_for_groundwater_m += amount.waiting_m;
             }
         }
+        let supplied_m = self.initial_m + self.input_rain_m + self.input_snow_m;
         MeltwaterTotals {
             stores_m,
             initial_m: self.initial_m,
+            input_rain_m: self.input_rain_m,
+            input_snow_m: self.input_snow_m,
             evaporated_m: self.evaporated_m,
             offshore_m: self.offshore_m,
             soil_recharge_m: self.soil_recharge_m,
             surface_routing_m: self.surface_routing_m,
             balance_error_m: stores_m.iter().sum::<f64>() + self.evaporated_m + self.offshore_m
-                - self.initial_m,
+                - supplied_m,
             first_groundwater_m: self.first_groundwater_m,
             first_groundwater_via_soil_m: self.first_groundwater_via_soil_m,
             waiting_for_groundwater_m,
@@ -155,7 +240,7 @@ impl MeltwaterTrace {
             first_groundwater_balance_error_m: waiting_for_groundwater_m
                 + self.first_groundwater_m
                 + self.first_groundwater_exit_m
-                - self.initial_m,
+                - supplied_m,
         }
     }
 
@@ -238,6 +323,10 @@ impl MeltwaterTrace {
             _ => {}
         }
     }
+}
+
+fn valid_source_area(x: &RangeInclusive<usize>, y: &RangeInclusive<usize>) -> bool {
+    !x.is_empty() && !y.is_empty() && *x.end() < WIDTH && *y.end() < HEIGHT
 }
 
 #[cfg(test)]
@@ -363,5 +452,74 @@ mod tests {
         assert_eq!(totals.stores_m[Ground as usize], 0.02);
         assert_eq!(totals.waiting_for_groundwater_m, 0.0);
         assert_eq!(totals.first_groundwater_balance_error_m, 0.0);
+    }
+
+    #[test]
+    fn precipitation_input_admits_only_the_selected_area_and_phase() {
+        use PrecipitationPhase::*;
+
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                upper_air: true,
+                ..Processes::default()
+            },
+        );
+        for (phase, rain_m, snow_m) in [(Rain, 0.01, 0.0), (Snow, 0.0, 0.02), (Both, 0.01, 0.02)] {
+            let mut trace =
+                MeltwaterTrace::from_upper_precipitation(&world, 2..=3, 3..=4, 2, 4, phase)
+                    .unwrap();
+            assert!(!trace.accepts_upper_precipitation(1));
+            assert!(trace.accepts_upper_precipitation(2));
+            assert!(trace.accepts_upper_precipitation(3));
+            assert!(!trace.accepts_upper_precipitation(4));
+
+            let included = index(3, 4);
+            trace.receive_ground_precipitation(index(4, 4), 1.0, 1.0);
+            trace.receive_ground_precipitation(index(3, 5), 1.0, 1.0);
+            trace.receive_ground_precipitation(included, 0.01, 0.02);
+            let totals = trace.totals();
+            assert_eq!(totals.initial_m, 0.0);
+            assert_eq!(totals.input_rain_m, rain_m);
+            assert_eq!(totals.input_snow_m, snow_m);
+            assert_eq!(totals.stores_m[TraceStore::Surface as usize], rain_m);
+            assert_eq!(totals.stores_m[TraceStore::Snow as usize], snow_m);
+            assert_eq!(totals.waiting_for_groundwater_m, rain_m + snow_m);
+
+            trace.transfer(
+                (included, TraceStore::Surface),
+                (included, TraceStore::Ground),
+                0.01,
+                0.01,
+            );
+            let totals = trace.totals();
+            assert_eq!(totals.first_groundwater_m, rain_m);
+            assert_eq!(totals.balance_error_m, 0.0);
+            assert_eq!(totals.first_groundwater_balance_error_m, 0.0);
+        }
+    }
+
+    #[test]
+    fn precipitation_source_rejects_missing_upper_air_and_invalid_bounds() {
+        let unsupported = World::new(42, false);
+        let from = MeltwaterTrace::from_upper_precipitation;
+        let phase = PrecipitationPhase::Both;
+        assert!(from(&unsupported, 0..=0, 0..=0, 0, 1, phase).is_none());
+
+        let mut world = World::with_processes(
+            42,
+            false,
+            Processes {
+                upper_air: true,
+                ..Processes::default()
+            },
+        );
+        world.step();
+        assert!(from(&world, 0..=WIDTH, 0..=0, 1, 2, phase).is_none());
+        assert!(from(&world, 0..=0, 0..=HEIGHT, 1, 2, phase).is_none());
+        assert!(from(&world, 0..=0, 0..=0, 1, 1, phase).is_none());
+        assert!(from(&world, 0..=0, 0..=0, 0, 2, phase).is_none());
+        assert!(from(&world, 0..=0, 0..=0, 1, 2, phase).is_some());
     }
 }

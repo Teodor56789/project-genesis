@@ -19,6 +19,7 @@
 - Experimental `--frozen-soil` freezes shallow pore water and slows water exchange through ice-filled soil. Daily budgets and the native cell inspector expose pore ice.
 - The `--snowmelt-series` inspector follows water from an existing snowpack through runoff, ice, soil, groundwater, and caves during a read-only replay.
 - Snowmelt reports count first groundwater arrival once per volume of tagged water, with a separate breakdown for arrival through shallow soil.
+- The `--precipitation-trace-series` inspector traces rain, snow, or both from upper-air arrivals in a selected area and tick window.
 
 ## 1.0.0
 

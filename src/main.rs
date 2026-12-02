@@ -25,6 +25,7 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine inspect <checkpoint> --water-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --ground-series DAYS [MIN_X MIN_Y MAX_X MAX_Y]
   genesis-engine inspect <checkpoint> --snowmelt-series DAYS MIN_X MIN_Y MAX_X MAX_Y
+  genesis-engine inspect <checkpoint> --precipitation-trace-series DAYS START_TICK END_TICK rain|snow|both MIN_X MIN_Y MAX_X MAX_Y
   genesis-engine inspect <checkpoint> --wet-path-series TICKS STEP START_X START_Y END_X END_Y
   genesis-engine inspect <checkpoint> --life-series TICKS STEP
   genesis-engine inspect <checkpoint> --spring-series TICKS STEP
@@ -36,6 +37,9 @@ const HELP: &str = "Genesis Engine, headless watershed
   genesis-engine fork <source-checkpoint> <new-checkpoint>
   genesis-engine bench [run options] [--seed N] [--no-life] [--nutrients] [--geomorphology] [--atmosphere] [--tectonics] [--volcanism] [--lava-flow] [--seasons] [--landslides] [--vegetation] [--tides] [--thermal] [--ice] [--greenhouse] [--karst] [--thermal-wind]
   genesis-engine cpu <checkpoint> <busy|idle|auto>
+
+Precipitation tracing tags water arriving from the upper air at absolute ground-arrival
+ticks from START_TICK up to but excluding END_TICK.
 
 Run options
   --ticks N         Additional ticks. Default is continuous, or 10000 for bench

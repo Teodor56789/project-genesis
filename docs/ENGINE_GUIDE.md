@@ -279,6 +279,14 @@ Only the snow in the source rectangle is tagged, and the report counts its desti
 
 `first_groundwater_m3` counts tagged water the first time it enters groundwater anywhere in the map. `first_groundwater_via_soil_m3` gives the portion that first entered from shallow soil. The total that reached groundwater, the water still on the map awaiting first arrival, and the exits before first arrival sum to the opening tagged volume. The first-arrival balance reports the residual of that sum.
 
+Use **--precipitation-trace-series DAYS START_TICK END_TICK rain|snow|both MIN_X MIN_Y MAX_X MAX_Y** to start with an empty tag and follow selected precipitation from the upper air. For a save at tick 672, the following traces four days and admits rain and snow arriving at ticks 768 through 863 in the selected cells.
+
+```powershell
+& $engine inspect runs\snow-study.genesis --precipitation-trace-series 4 768 864 both 20 16 29 26 | Set-Content runs\storm-trace.csv
+```
+
+The engine tags water at arrival in the surface liquid or snowpack, after in-flight phase changes and vapor losses. The opening tick shown for each step determines whether the arrival is inside the window. An earlier cloud release can therefore arrive during the window. Local lower-air condensation is outside the upper-air source. Select a save with upper-air precipitation enabled and without vegetation. `cumulative_tagged_rain_input_m3` and `cumulative_tagged_snow_input_m3` accumulate the admitted volumes and supply the denominator for first-arrival fractions. An evaporated parcel ends its tracked path. A later arrival during the window is a new admission, even if some of that water previously evaporated.
+
 ### Optional nutrient cycle
 
 Create a separate world with **--nutrients** to try dissolved uptake, tissue storage and recycling. Nutrient rides with liquid water, stays behind during evaporation, and enters wet cells from decomposing detritus. Organisms need enough energy and stored nutrient to divide. Each offspring receives a share of the parent's material. Death returns the organism's remaining nutrient to detritus where it dies.

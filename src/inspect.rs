@@ -9,7 +9,7 @@ use std::time::Duration;
 use genesis_engine::atmosphere::GAS_NAMES;
 use genesis_engine::basins;
 use genesis_engine::checkpoint;
-use genesis_engine::meltwater::{MeltwaterTrace, TraceStore};
+use genesis_engine::meltwater::{MeltwaterTrace, PrecipitationPhase, TraceStore};
 use genesis_engine::world::{
     CAVE, CELL_METRES, CellBudget, FLUX_NAMES, GROUND, HEIGHT, LifeEvent, MINUTES_PER_TICK, Region,
     SPRING_OUTLET, SURFACE, TICKS_PER_DAY, WET, WIDTH, Water, World, gravity, index,
@@ -18,6 +18,54 @@ use genesis_engine::world::{
 use crate::{DEFAULT_BUSY_CPU_PERCENT, host, usage};
 
 const FRESH_SALINITY_LIMIT: f64 = 0.5;
+
+struct PrecipitationTraceEvent {
+    start_tick: u64,
+    end_tick: u64,
+    phase: PrecipitationPhase,
+}
+
+impl PrecipitationTraceEvent {
+    fn read(args: &mut impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut read_tick = |name| {
+            args.next()
+                .and_then(|value| value.to_str()?.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    usage(&format!(
+                        "--precipitation-trace-series needs an absolute {name}"
+                    ))
+                })
+        };
+        let start_tick = read_tick("START_TICK")?;
+        let end_tick = read_tick("END_TICK")?;
+        if start_tick >= end_tick {
+            return Err(usage("precipitation trace needs START_TICK < END_TICK"));
+        }
+        let phase = match args.next().as_deref().and_then(|value| value.to_str()) {
+            Some("rain") => PrecipitationPhase::Rain,
+            Some("snow") => PrecipitationPhase::Snow,
+            Some("both") => PrecipitationPhase::Both,
+            _ => {
+                return Err(usage(
+                    "precipitation trace phase must be rain, snow, or both",
+                ));
+            }
+        };
+        Ok(Self {
+            start_tick,
+            end_tick,
+            phase,
+        })
+    }
+
+    fn phase_name(&self) -> &'static str {
+        match self.phase {
+            PrecipitationPhase::Rain => "rain",
+            PrecipitationPhase::Snow => "snow",
+            PrecipitationPhase::Both => "both",
+        }
+    }
+}
 
 fn read_station(
     x: Option<OsString>,
@@ -118,7 +166,11 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         return cell_series_csv(checkpoint::load(path)?, ticks, stride, &stations);
     }
     if let Some(
-        format @ ("--water-series" | "--ground-series" | "--snowmelt-series" | "--flow-series"
+        format @ ("--water-series"
+        | "--ground-series"
+        | "--snowmelt-series"
+        | "--precipitation-trace-series"
+        | "--flow-series"
         | "--bank-series"),
     ) = format
     {
@@ -132,10 +184,19 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         } else {
             None
         };
+        let precipitation = if format == "--precipitation-trace-series" {
+            Some(PrecipitationTraceEvent::read(&mut args)?)
+        } else {
+            None
+        };
         let first_x = match format {
-            "--snowmelt-series" => Some(args.next().ok_or_else(|| {
-                usage("--snowmelt-series needs source bounds MIN_X MIN_Y MAX_X MAX_Y")
-            })?),
+            "--snowmelt-series" | "--precipitation-trace-series" => {
+                Some(args.next().ok_or_else(|| {
+                    usage(&format!(
+                        "{format} needs source bounds MIN_X MIN_Y MAX_X MAX_Y"
+                    ))
+                })?)
+            }
             "--water-series" | "--ground-series" => args.next(),
             _ => None,
         };
@@ -159,7 +220,9 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
             Some(section) => flow_series_csv(world, days, section),
             None if format == "--bank-series" => bank_series_csv(world, days),
             None if format == "--ground-series" => ground_series_csv(world, days, x, y),
-            None if format == "--snowmelt-series" => snowmelt_series_csv(world, days, x, y),
+            None if matches!(format, "--snowmelt-series" | "--precipitation-trace-series") => {
+                water_trace_series_csv(world, days, x, y, precipitation)
+            }
             None => water_series_csv(world, days, x, y),
         };
     }
@@ -168,7 +231,7 @@ pub fn command(path: &Path, mut args: impl Iterator<Item = OsString>) -> io::Res
         Some("--map") => Some(Layer::read(args.next())?.unwrap_or(Layer::Water)),
         _ => {
             return Err(usage(
-                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --ground-series, --snowmelt-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
+                "inspect accepts --map, --csv, --budget, --cell-series, --life-series, --spring-series, --wet-path-series, --fresh-route, --water-series, --ground-series, --snowmelt-series, --precipitation-trace-series, --flow-series, --bank-series, --events, --basins, --basin-changes, or --html",
             ));
         }
     };
@@ -1546,27 +1609,50 @@ fn replay_days(
     Ok(())
 }
 
-fn snowmelt_series_csv(
+fn water_trace_series_csv(
     mut world: World,
     days: u64,
     x: RangeInclusive<usize>,
     y: RangeInclusive<usize>,
+    precipitation: Option<PrecipitationTraceEvent>,
 ) -> io::Result<()> {
+    let (command, replay) = if precipitation.is_some() {
+        ("--precipitation-trace-series", "precipitation trace")
+    } else {
+        ("--snowmelt-series", "snowmelt replay")
+    };
     if world.vegetation().is_some() {
-        return Err(usage(
-            "--snowmelt-series requires a world without vegetation",
-        ));
+        return Err(usage(&format!(
+            "{command} requires a world without vegetation"
+        )));
     }
     let end = days
         .checked_mul(TICKS_PER_DAY)
         .and_then(|ticks| world.tick().checked_add(ticks))
-        .ok_or_else(|| usage("snowmelt replay would exceed the maximum tick"))?;
+        .ok_or_else(|| usage(&format!("{replay} would exceed the maximum tick")))?;
     let [min_x, min_y, max_x, max_y] = [*x.start(), *y.start(), *x.end(), *y.end()];
-    let mut trace = MeltwaterTrace::from_snow(&world, x, y)
-        .ok_or_else(|| usage("--snowmelt-series requires a checkpoint with snowpack"))?;
+    let mut trace = if let Some(event) = &precipitation {
+        if event.start_tick < world.tick() || event.end_tick > end {
+            return Err(usage(
+                "precipitation trace window must be inside the replay ticks",
+            ));
+        }
+        MeltwaterTrace::from_upper_precipitation(
+            &world,
+            x,
+            y,
+            event.start_tick,
+            event.end_tick,
+            event.phase,
+        )
+        .ok_or_else(|| usage("--precipitation-trace-series requires a checkpoint with upper air"))?
+    } else {
+        MeltwaterTrace::from_snow(&world, x, y)
+            .ok_or_else(|| usage("--snowmelt-series requires a checkpoint with snowpack"))?
+    };
     let mut background = host::Background::start(DEFAULT_BUSY_CPU_PERCENT)?;
     let mut out = BufWriter::new(io::stdout().lock());
-    writeln!(
+    write!(
         out,
         concat!(
             "tick,source_min_x,source_min_y,source_max_x,source_max_y,initial_tagged_m3,",
@@ -1577,6 +1663,13 @@ fn snowmelt_series_csv(
             "waiting_for_groundwater_m3,exit_before_groundwater_m3,first_groundwater_balance_error_m3"
         )
     )?;
+    if precipitation.is_some() {
+        write!(
+            out,
+            ",event_start_tick,event_end_tick,event_phase,cumulative_tagged_rain_input_m3,cumulative_tagged_snow_input_m3"
+        )?;
+    }
+    writeln!(out)?;
 
     let area = CELL_METRES.powi(2);
     loop {
@@ -1605,6 +1698,17 @@ fn snowmelt_series_csv(
         ] {
             write!(out, ",{:.12e}", depth * area)?;
         }
+        if let Some(event) = &precipitation {
+            write!(
+                out,
+                ",{},{},{},{:.12e},{:.12e}",
+                event.start_tick,
+                event.end_tick,
+                event.phase_name(),
+                totals.input_rain_m * area,
+                totals.input_snow_m * area,
+            )?;
+        }
         writeln!(out)?;
         out.flush()?;
         if tick == end {
@@ -1613,11 +1717,11 @@ fn snowmelt_series_csv(
         if host::stop_requested() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "snowmelt replay interrupted",
+                format!("{replay} interrupted"),
             ));
         }
         if !world.advance_meltwater_day(&mut trace) {
-            return Err(usage("snowmelt replay could not advance by a day"));
+            return Err(usage(&format!("{replay} could not advance by a day")));
         }
         let sample = background.sample()?;
         background.pace(sample);

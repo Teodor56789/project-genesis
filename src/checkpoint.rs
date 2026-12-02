@@ -2557,6 +2557,94 @@ mod tests {
     }
 
     #[test]
+    fn precipitation_trace_uses_the_ground_arrival_tick() {
+        use crate::meltwater::{MeltwaterTrace, PrecipitationPhase};
+
+        let cold = controlled_cold_cloud(true);
+        let mut reference = World::from_state(cold.state().clone());
+        let measured = reference.measure_day().unwrap();
+        assert!(
+            measured
+                .iter()
+                .any(|cell| cell.upper_snow_at_ground_m > 0.0)
+        );
+        for (start, end) in [(0, 1), (1, 2)] {
+            let mut observed = World::from_state(cold.state().clone());
+            let mut trace = MeltwaterTrace::from_upper_precipitation(
+                &observed,
+                5..=5,
+                20..=20,
+                start,
+                end,
+                PrecipitationPhase::Snow,
+            )
+            .unwrap();
+            assert!(observed.advance_meltwater_day(&mut trace));
+            let totals = trace.totals();
+            assert_eq!(totals.initial_m, 0.0);
+            assert_eq!(totals.input_rain_m, 0.0);
+            assert_eq!(totals.input_snow_m > 0.0, start == 1);
+            assert!(totals.balance_error_m.abs() < 1e-14);
+            assert!(totals.first_groundwater_balance_error_m.abs() < 1e-14);
+            assert_eq!(encode(observed.state()), encode(reference.state()));
+        }
+    }
+
+    #[test]
+    fn mixed_precipitation_trace_matches_selected_ground_arrival_budgets() {
+        use crate::meltwater::{MeltwaterTrace, PrecipitationPhase};
+        use crate::world::index;
+
+        let cold = controlled_cold_cloud(true);
+        let mut state = cold.state().clone();
+        let warm = index(6, 20);
+        let excluded = index(4, 20);
+        let heat = state.heat.as_mut().unwrap();
+        let clouds = heat.clouds.as_mut().unwrap();
+        clouds[warm].temperature_k = 285.0;
+        clouds[warm].liquid_m += 0.02;
+        clouds[excluded].liquid_m += 0.02;
+        heat.columns[warm].air_k = 289.0;
+        heat.columns[warm].deep_k = 289.0;
+        heat.columns[warm].soil.temperatures_k = [289.0; 4];
+        state.initial.depth += 0.04;
+
+        let mut reference = World::from_state(state.clone());
+        let budget = reference.measure_day().unwrap();
+        let mut expected = [0.0; 2];
+        for cell in &budget[index(5, 20)..=warm] {
+            expected[0] += cell.upper_rain_m
+                - cell.upper_rain_evaporated_m
+                - cell.upper_snow_sublimated_m
+                - cell.upper_snow_at_ground_m
+                + cell.upper_snow_transit_initial_m
+                - cell.upper_snow_transit_final_m;
+            expected[1] += cell.upper_snow_at_ground_m;
+        }
+        assert!(expected.iter().all(|&depth| depth > 0.0));
+        assert!(budget[excluded].upper_snow_at_ground_m > 0.0);
+
+        let mut observed = World::from_state(state);
+        let mut trace = MeltwaterTrace::from_upper_precipitation(
+            &observed,
+            5..=6,
+            20..=20,
+            0,
+            TICKS_PER_DAY,
+            PrecipitationPhase::Both,
+        )
+        .unwrap();
+        assert!(observed.advance_meltwater_day(&mut trace));
+        let totals = trace.totals();
+        assert!((totals.input_rain_m - expected[0]).abs() < 1e-13);
+        assert!((totals.input_snow_m - expected[1]).abs() < 1e-13);
+        assert!(trace.is_within_water_inventory(&observed));
+        assert!(totals.balance_error_m.abs() < 1e-14);
+        assert!(totals.first_groundwater_balance_error_m.abs() < 1e-14);
+        assert_eq!(encode(observed.state()), encode(reference.state()));
+    }
+
+    #[test]
     fn finite_snow_flight_checkpoint_rejects_invalid_transit_depth() {
         let world = controlled_cold_cloud(true);
         let mut malformed = world.state().clone();
