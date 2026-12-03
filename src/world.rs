@@ -651,6 +651,7 @@ pub struct Processes {
     pub snow_wind_drift: bool,
     pub rain_wind_drift: bool,
     pub rain_drop_diameter: Option<RainDropDiameter>,
+    pub rain_drop_spectrum: bool,
     pub soil_recharge: bool,
     pub frozen_soil: bool,
     pub paired_reproduction: bool,
@@ -971,10 +972,13 @@ impl World {
         let warm_clouds =
             processes.warm_clouds || cloud_shading || falling_snow || processes.rain_wind_drift;
         let air_circulation = processes.air_circulation || warm_clouds;
+        let rain_drop_spectrum =
+            processes.rain_drop_spectrum && processes.rain_drop_diameter.is_none();
         let rain_recycling = processes.rain_recycling
             || air_circulation
             || processes.finite_rain_evaporation
-            || processes.rain_drop_diameter.is_some();
+            || processes.rain_drop_diameter.is_some()
+            || rain_drop_spectrum;
         let upper_air = processes.upper_air || rain_recycling || processes.observe_precipitation;
         let air_gas_transport = processes.air_gas_transport || air_circulation;
         let air_heat_transport = processes.air_heat_transport || air_gas_transport;
@@ -1232,13 +1236,15 @@ impl World {
             heat.finite_rain_evaporation = processes.finite_rain_evaporation
                 || finite_snow_flight
                 || processes.rain_wind_drift
-                || processes.rain_drop_diameter.is_some();
+                || processes.rain_drop_diameter.is_some()
+                || rain_drop_spectrum;
             if finite_snow_flight {
                 heat.snow_in_transit_m = Some(vec![0.0; CELLS]);
             }
             heat.snow_wind_drift = processes.snow_wind_drift;
             heat.rain_wind_drift = processes.rain_wind_drift;
             heat.rain_drop_diameter = processes.rain_drop_diameter;
+            heat.rain_drop_spectrum = rain_drop_spectrum;
             if processes.observe_precipitation {
                 heat.ground_precipitation_m = Some(vec![[0.0; 2]; CELLS]);
             }

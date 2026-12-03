@@ -73,6 +73,7 @@ const PRECIPITATION_SAMPLE_FLAG: u64 = 1 << 34;
 const SNOW_WIND_DRIFT_FLAG: u64 = 1 << 35;
 const RAIN_WIND_DRIFT_FLAG: u64 = 1 << 36;
 const RAIN_DROP_DIAMETER_FLAG: u64 = 1 << 37;
+const RAIN_DROP_SPECTRUM_FLAG: u64 = 1 << 38;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -464,6 +465,15 @@ fn encode(state: &State) -> Vec<u8> {
                     .is_some()
                 {
                     RAIN_DROP_DIAMETER_FLAG
+                } else {
+                    0
+                }
+                | if state
+                    .heat
+                    .as_ref()
+                    .is_some_and(Heat::has_rain_drop_spectrum)
+                {
+                    RAIN_DROP_SPECTRUM_FLAG
                 } else {
                     0
                 },
@@ -918,6 +928,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let snow_wind_drift = flags & SNOW_WIND_DRIFT_FLAG != 0;
     let rain_wind_drift = flags & RAIN_WIND_DRIFT_FLAG != 0;
     let custom_rain_drop_diameter = flags & RAIN_DROP_DIAMETER_FLAG != 0;
+    let rain_drop_spectrum = flags & RAIN_DROP_SPECTRUM_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -953,7 +964,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | PRECIPITATION_SAMPLE_FLAG
         | SNOW_WIND_DRIFT_FLAG
         | RAIN_WIND_DRIFT_FLAG
-        | RAIN_DROP_DIAMETER_FLAG;
+        | RAIN_DROP_DIAMETER_FLAG
+        | RAIN_DROP_SPECTRUM_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -1014,6 +1026,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (snow_wind_drift && !(finite_snow_flight && air_circulation))
         || (rain_wind_drift && !(finite_rain_evaporation && air_circulation))
         || (custom_rain_drop_diameter && !finite_rain_evaporation)
+        || (rain_drop_spectrum && (!finite_rain_evaporation || custom_rain_drop_diameter))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1486,6 +1499,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             snow_wind_drift,
             rain_wind_drift,
             rain_drop_diameter,
+            rain_drop_spectrum,
             ground_precipitation_m: if precipitation_sample {
                 Some(
                     (0..CELLS)
@@ -2915,6 +2929,64 @@ mod tests {
     }
 
     #[test]
+    fn rain_drop_spectrum_preserves_mixed_weather_across_resume() {
+        use crate::world::{AIR, Processes, index};
+
+        let world = World::with_processes(
+            42,
+            false,
+            Processes {
+                rain_drop_spectrum: true,
+                rain_wind_drift: true,
+                snow_wind_drift: true,
+                observe_precipitation: true,
+                background_temperature_offset_k: -28,
+                ..Processes::default()
+            },
+        );
+        let mut state = world.state().clone();
+        let warm = index(6, 20);
+        let cold = index(5, 20);
+        let heat = state.heat.as_mut().unwrap();
+        let clouds = heat.clouds.as_mut().unwrap();
+        clouds[cold].liquid_m += 0.02;
+        clouds[warm].temperature_k = 285.0;
+        clouds[warm].liquid_m += 0.02;
+        heat.columns[warm].air_k = 289.0;
+        heat.columns[warm].deep_k = 289.0;
+        heat.columns[warm].soil.temperatures_k = [289.0; 4];
+        heat.initial_j_m2 = heat.inventory(&state.water);
+        state.initial.depth += 0.04;
+        for column in &mut state.air_motion.as_mut().unwrap().columns {
+            column.east_momentum = 0.5 * column.effective_depth_m;
+        }
+
+        let mut continuous = World::from_state(state);
+        continuous.step();
+        let opening = encode(continuous.state());
+        let mut resumed = decode(&opening).unwrap();
+        assert!(resumed.heat().unwrap().has_rain_drop_spectrum());
+        assert_eq!(resumed.heat().unwrap().rain_drop_diameter_um(), None);
+        let budgets = resumed.measure_day().unwrap();
+        assert!(budgets.iter().any(|cell| cell.upper_snow_at_ground_m > 0.0));
+        assert!(
+            budgets
+                .iter()
+                .any(|cell| cell.upper_rain_drift_m.abs() > 1e-8)
+        );
+        assert!(budgets.iter().all(|cell| {
+            cell.falling_snow_balance_error_m().abs() < 1e-12
+                && cell.balance_error()[AIR].depth.abs() < 1e-12
+        }));
+        for _ in 0..TICKS_PER_DAY {
+            continuous.step();
+        }
+        let final_bytes = encode(resumed.state());
+        assert_eq!(final_bytes, encode(continuous.state()));
+        assert!(decode(&final_bytes).is_ok());
+    }
+
+    #[test]
     fn seasonal_watershed_replays_with_all_optional_processes() {
         let processes = crate::world::Processes {
             seeded_terrain: true,
@@ -2963,6 +3035,7 @@ mod tests {
             snow_wind_drift: true,
             rain_wind_drift: true,
             rain_drop_diameter: RainDropDiameter::new(2200),
+            rain_drop_spectrum: false,
             observe_precipitation: true,
             background_temperature_offset_k: -8,
             greenhouse: true,

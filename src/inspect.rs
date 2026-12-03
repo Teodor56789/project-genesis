@@ -677,6 +677,12 @@ pub fn describe(world: &World) {
     if let Some(diameter) = world.heat().and_then(|heat| heat.rain_drop_diameter_um()) {
         println!("Representative raindrop diameter {diameter} µm");
     }
+    if world
+        .heat()
+        .is_some_and(|heat| heat.has_rain_drop_spectrum())
+    {
+        println!("Rain size spectrum | 1000, 1400 and 2500 µm");
+    }
     if let Some(slope) = world.landslides() {
         println!(
             "Slopes | transfers {} | displaced soil {:.3} m³ | drained pore water {:.3} m³",

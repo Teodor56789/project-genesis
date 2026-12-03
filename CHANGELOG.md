@@ -24,6 +24,7 @@
 - Experimental `--snow-wind-drift` moves snow still in flight with the modeled wind and reports its net horizontal transfer.
 - Experimental `--rain-wind-drift` moves liquid precipitation downwind before it lands. Storm traces and viewer observations use the destination cells.
 - `--rain-drop-diameter-um` varies representative raindrop size for evaporation and drift experiments and saves the choice with the world.
+- Experimental `--rain-drop-spectrum` tracks three liquid drop sizes with shared vapor exchange and size-dependent descent and drift.
 
 ## 1.0.0
 

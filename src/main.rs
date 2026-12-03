@@ -79,6 +79,7 @@ Run options
   --snow-wind-drift     Carry snow in flight with horizontal wind (new/bench)
   --rain-wind-drift     Carry falling rain with horizontal wind (new/bench)
   --rain-drop-diameter-um N  Set a representative liquid drop diameter from 1000 to 2500 µm (new/bench)
+  --rain-drop-spectrum  Use three representative raindrop sizes in each rain column (new/bench)
   --observe-precipitation  Save upper-air rain and snow arrivals from the last tick (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
@@ -391,6 +392,10 @@ impl Options {
                 options.processes.rain_wind_drift = true;
                 continue;
             }
+            if name == "--rain-drop-spectrum" && mode != "resume" {
+                options.processes.rain_drop_spectrum = true;
+                continue;
+            }
             if name == "--soil-recharge" && mode != "resume" {
                 options.processes.soil_recharge = true;
                 continue;
@@ -541,6 +546,11 @@ impl Options {
             )
             .ok_or_else(|| usage("oxygen and carbon dioxide must total at most one million ppm"))?;
             options.processes.atmosphere = Some(founding);
+        }
+        if options.processes.rain_drop_spectrum && options.processes.rain_drop_diameter.is_some() {
+            return Err(usage(
+                "choose either --rain-drop-spectrum or --rain-drop-diameter-um",
+            ));
         }
         Ok(options)
     }
