@@ -74,6 +74,7 @@ const SNOW_WIND_DRIFT_FLAG: u64 = 1 << 35;
 const RAIN_WIND_DRIFT_FLAG: u64 = 1 << 36;
 const RAIN_DROP_DIAMETER_FLAG: u64 = 1 << 37;
 const RAIN_DROP_SPECTRUM_FLAG: u64 = 1 << 38;
+const SOIL_ROOT_UPTAKE_FLAG: u64 = 1 << 39;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -474,6 +475,15 @@ fn encode(state: &State) -> Vec<u8> {
                     .is_some_and(Heat::has_rain_drop_spectrum)
                 {
                     RAIN_DROP_SPECTRUM_FLAG
+                } else {
+                    0
+                }
+                | if state
+                    .vegetation
+                    .as_ref()
+                    .is_some_and(CanopyField::has_soil_root_uptake)
+                {
+                    SOIL_ROOT_UPTAKE_FLAG
                 } else {
                     0
                 },
@@ -929,6 +939,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
     let rain_wind_drift = flags & RAIN_WIND_DRIFT_FLAG != 0;
     let custom_rain_drop_diameter = flags & RAIN_DROP_DIAMETER_FLAG != 0;
     let rain_drop_spectrum = flags & RAIN_DROP_SPECTRUM_FLAG != 0;
+    let soil_root_uptake = flags & SOIL_ROOT_UPTAKE_FLAG != 0;
     let upper_air = upper_header || (momentum && flags & (1 << 17) != 0);
     let thermal_condensation = condensation_header || (momentum && flags & (1 << 16) != 0);
     let root_stability = rooted_header || ((condensation_header || momentum) && flags & 32768 != 0);
@@ -965,7 +976,8 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         | SNOW_WIND_DRIFT_FLAG
         | RAIN_WIND_DRIFT_FLAG
         | RAIN_DROP_DIAMETER_FLAG
-        | RAIN_DROP_SPECTRUM_FLAG;
+        | RAIN_DROP_SPECTRUM_FLAG
+        | SOIL_ROOT_UPTAKE_FLAG;
     let vegetation_header = genesis && code & 0xe0 == 0xe0;
     let vegetation_enabled = vegetation_header || flags & 128 != 0;
     let orbit_header = genesis && matches!(code & 0xe0, 0x80 | 0xc0);
@@ -1027,6 +1039,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         || (rain_wind_drift && !(finite_rain_evaporation && air_circulation))
         || (custom_rain_drop_diameter && !finite_rain_evaporation)
         || (rain_drop_spectrum && (!finite_rain_evaporation || custom_rain_drop_diameter))
+        || (soil_root_uptake && !(soil_recharge && vegetation_enabled))
         || (graded_sediment && !geology)
         || (plant_dispersal && !vegetation_enabled)
         || (root_stability && !(slope_enabled && vegetation_enabled))
@@ -1321,6 +1334,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             });
         }
         Some(CanopyField {
+            soil_root_uptake,
             cells,
             initial_organic,
             dispersal: plant_dispersal,
@@ -3011,6 +3025,7 @@ mod tests {
             landslides: true,
             root_stability: true,
             vegetation: true,
+            soil_root_uptake: true,
             plant_dispersal: true,
             lava_flow: true,
             tides: true,
@@ -3058,6 +3073,7 @@ mod tests {
         assert!(restarted.has_density_groundwater());
         assert!(restarted.has_seeded_aquifer());
         assert!(restarted.vegetation().unwrap().has_dispersal());
+        assert!(restarted.vegetation().unwrap().has_soil_root_uptake());
         assert!(restarted.geomorphology().unwrap().coarse_cells().is_some());
         assert!(restarted.has_bank_seepage());
         assert!(restarted.has_bank_storage());

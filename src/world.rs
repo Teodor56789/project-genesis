@@ -145,6 +145,7 @@ pub struct CellBudget {
     pub routed: [Water; 4],
     pub biological_nutrient: f64,
     pub canopy_ground_exchange: Water,
+    pub canopy_soil_exchange: Water,
     pub transpiration_depth: f64,
     pub offshore_exchange: Water,
     pub frozen_surface_m: f64,
@@ -188,6 +189,7 @@ impl CellBudget {
         balance.remove(self.soil_capture);
         balance.add(self.soil_recharge);
         balance.add(self.soil_overflow);
+        balance.remove(self.canopy_soil_exchange);
         balance.depth += self.soil_freeze_m - self.soil_thaw_m;
         balance
     }
@@ -630,6 +632,7 @@ pub struct Processes {
     pub landslides: bool,
     pub root_stability: bool,
     pub vegetation: bool,
+    pub soil_root_uptake: bool,
     pub plant_dispersal: bool,
     pub lava_flow: bool,
     pub tides: bool,
@@ -959,8 +962,10 @@ impl World {
     }
 
     pub fn with_processes(seed: u64, life: bool, processes: Processes) -> Self {
-        let vegetation =
-            processes.vegetation || processes.root_stability || processes.plant_dispersal;
+        let vegetation = processes.vegetation
+            || processes.root_stability
+            || processes.plant_dispersal
+            || processes.soil_root_uptake;
         let landslides = processes.landslides || processes.root_stability;
         let nutrient_cycle = processes.nutrients || vegetation;
         let regional_air =
@@ -1062,11 +1067,14 @@ impl World {
                 snow.falling_snow = falling_snow;
                 snow
             }),
-            soil_water: (processes.soil_recharge || processes.frozen_soil).then(|| {
-                let mut soil = crate::soil_water::SoilWater::found();
-                soil.frozen = processes.frozen_soil;
-                soil
-            }),
+            soil_water: (processes.soil_recharge
+                || processes.frozen_soil
+                || processes.soil_root_uptake)
+                .then(|| {
+                    let mut soil = crate::soil_water::SoilWater::found();
+                    soil.frozen = processes.frozen_soil;
+                    soil
+                }),
             paired_reproduction: processes.paired_reproduction,
             greenhouse: processes.greenhouse,
             weather: processes.weather && !air_momentum,
@@ -1189,6 +1197,7 @@ impl World {
                 .collect();
             let mut canopy = CanopyField::found(cells);
             canopy.dispersal = processes.plant_dispersal;
+            canopy.soil_root_uptake = processes.soil_root_uptake;
             state.vegetation = Some(canopy);
         }
         state.initial = total_inventory(&state);
@@ -2092,6 +2101,11 @@ impl World {
             .atmosphere
             .as_mut()
             .expect("vegetation uses atmospheric gases");
+        let mut root_soil = self
+            .state
+            .soil_water
+            .as_mut()
+            .filter(|_| vegetation.soil_root_uptake);
         for (i, (cover, stores)) in vegetation
             .cells
             .iter_mut()
@@ -2103,6 +2117,18 @@ impl World {
             }
             let tile = self.terrain[i];
             let root_storage = tile.root_water_depth(stores[GROUND].depth);
+            let soil_cell = root_soil.as_deref_mut().map(|soil| &mut soil.cells[i]);
+            let (supply, soil_supply) = if let Some(soil) = &soil_cell {
+                root_water_supply(stores[GROUND], root_storage, soil.water)
+            } else {
+                (
+                    Water {
+                        depth: root_storage,
+                        ..stores[GROUND]
+                    },
+                    Water::default(),
+                )
+            };
             let capacity = if self.state.thermal_condensation {
                 self.state
                     .heat
@@ -2115,22 +2141,48 @@ impl World {
             let gases = &mut air.cells[i].air;
             let transfers = cover.advance_day(Conditions {
                 daylight,
-                water_moles_m2: root_storage / WATER_DEPTH_PER_MOL,
+                water_moles_m2: supply.depth / WATER_DEPTH_PER_MOL,
                 humidity_deficit_moles_m2: (capacity - stores[AIR].depth).max(0.0)
                     / WATER_DEPTH_PER_MOL,
                 oxygen_moles_m2: gases[1],
                 co2_moles_m2: gases[2],
-                mineral_kg_m2: stores[GROUND].nutrient,
-                salinity_kg_m3: stores[GROUND].salinity(),
+                mineral_kg_m2: supply.nutrient,
+                salinity_kg_m3: if soil_cell.is_some() {
+                    supply.salinity()
+                } else {
+                    stores[GROUND].salinity()
+                },
                 flooded_fraction: (stores[SURFACE].depth / 0.25).min(1.0),
             });
             let net = transfers.fixed_moles_m2 - transfers.oxidized_moles_m2;
             let transpired = WATER_DEPTH_PER_MOL * transfers.transpired_moles_m2;
-            let root_exchange = Water {
-                depth: (-net * WATER_DEPTH_PER_MOL - transpired).max(-stores[GROUND].depth),
+            let mut root_exchange = Water {
+                depth: -net * WATER_DEPTH_PER_MOL - transpired,
                 salt: 0.0,
-                nutrient: (-net * NUTRIENT_KG_PER_MOL).max(-stores[GROUND].nutrient),
+                nutrient: -net * NUTRIENT_KG_PER_MOL,
             };
+            if let Some(soil) = soil_cell {
+                let exchange = Water {
+                    depth: split_root_withdrawal(
+                        root_exchange.depth,
+                        soil_supply.depth,
+                        supply.depth,
+                    ),
+                    salt: 0.0,
+                    nutrient: split_root_withdrawal(
+                        root_exchange.nutrient,
+                        soil_supply.nutrient,
+                        supply.nutrient,
+                    ),
+                };
+                soil.water.add(exchange);
+                root_exchange.remove(exchange);
+                if RECORD {
+                    budget[i].canopy_soil_exchange.add(exchange);
+                }
+            }
+            root_exchange.depth = root_exchange.depth.max(-stores[GROUND].depth);
+            root_exchange.nutrient = root_exchange.nutrient.max(-stores[GROUND].nutrient);
             stores[GROUND].add(root_exchange);
             stores[AIR].depth += transpired;
             if let Some(heat) = &mut self.state.heat {
@@ -2144,17 +2196,23 @@ impl World {
             }
         }
         if vegetation.has_dispersal() {
-            let habitat = self
-                .terrain
-                .iter()
-                .zip(&self.state.water)
-                .map(|(tile, stores)| {
+            let habitat = self.terrain.iter().zip(&self.state.water).enumerate().map(
+                |(i, (tile, stores))| {
+                    let accessible = tile.root_water_depth(stores[GROUND].depth);
+                    let (depth, salinity) = if let Some(soil) = &root_soil {
+                        let (supply, _) =
+                            root_water_supply(stores[GROUND], accessible, soil.water(i));
+                        (supply.depth, supply.salinity())
+                    } else {
+                        (accessible, stores[GROUND].salinity())
+                    };
                     rooted_habitat(
-                        tile.root_water_depth(stores[GROUND].depth) / WATER_DEPTH_PER_MOL,
-                        stores[GROUND].salinity(),
+                        depth / WATER_DEPTH_PER_MOL,
+                        salinity,
                         (stores[SURFACE].depth / 0.25).min(1.0),
                     )
-                });
+                },
+            );
             vegetation.disperse(&self.neighbors, habitat);
         }
     }
@@ -3084,6 +3142,31 @@ fn thermal_vapor_drift(from_k: f64, to_k: f64, east_face: bool) -> f64 {
     (background + 0.03 * (to_k - from_k)).clamp(-0.12, 0.12)
 }
 
+fn root_water_supply(ground: Water, accessible_ground_m: f64, shallow: Water) -> (Water, Water) {
+    // Leave some liquid in the shallow soil as a carrier for excluded solutes.
+    let soil = if shallow.depth > 0.0 {
+        shallow.parcel((0.9 * shallow.depth).min((shallow.depth - 1e-6).max(0.0)))
+    } else {
+        Water::default()
+    };
+    let mut total = if ground.depth > 0.0 {
+        ground.parcel(accessible_ground_m)
+    } else {
+        Water::default()
+    };
+    total.add(soil);
+    (total, soil)
+}
+
+fn split_root_withdrawal(net: f64, soil: f64, total: f64) -> f64 {
+    if net < 0.0 && total > 0.0 {
+        // Net production and transpiration draw proportionally on the opening supplies.
+        net * (soil / total)
+    } else {
+        0.0
+    }
+}
+
 fn habitat(water: Water, tile: Tile, genome: Genome) -> f64 {
     let depth = tile.surface_depth(water.depth);
     if depth < WET {
@@ -3951,6 +4034,56 @@ mod tests {
         assert!(world.ice().unwrap().depth(lake) < 1e-12);
         assert!((world.heat_inventory().unwrap() - warm_energy).abs() < 0.01);
         assert!((world.inventory().depth - inventory.depth).abs() < 1e-9);
+    }
+
+    #[test]
+    fn roots_draw_water_and_nutrients_from_liquid_soil_but_leave_salt_and_ice() {
+        let mut world = World::with_processes(
+            42,
+            false,
+            Processes {
+                soil_root_uptake: true,
+                frozen_soil: true,
+                ..Processes::default()
+            },
+        );
+        let wet = index(14, 17);
+        let frozen = index(14, 7);
+        let canopy = world.state.vegetation.as_mut().unwrap();
+        canopy.cells.fill(Canopy::default());
+        for i in [wet, frozen] {
+            canopy.cells[i].live_moles_m2 = 4.0;
+            let tile = world.terrain[i];
+            world.state.water[i][GROUND].depth = tile.storage_for_ground_head(tile.bed - 4.0);
+            world.state.water[i][SURFACE] = Water::default();
+            world.state.water[i][AIR] = Water::default();
+        }
+        let soil = world.state.soil_water.as_mut().unwrap();
+        soil.cells[wet].water = Water {
+            depth: 0.015,
+            salt: 0.0001,
+            nutrient: 0.03,
+        };
+        soil.cells[frozen].ice_m = 0.015;
+        let opening = world.inventory();
+        let old_soil = world.soil_water().unwrap().water(wet);
+        let mut budget = vec![CellBudget::default(); CELLS];
+        budget[wet].soil_initial = old_soil;
+        world.advance_canopy::<true>(&mut budget);
+        let moved = budget[wet].canopy_soil_exchange;
+        assert!(moved.depth < 0.0 && moved.nutrient < 0.0);
+        assert_eq!(moved.salt, 0.0);
+        assert_eq!(budget[frozen].canopy_soil_exchange, Water::default());
+        assert_eq!(world.soil_water().unwrap().ice(frozen), 0.015);
+        let field = world.vegetation().unwrap();
+        assert!(field.cells()[wet].live_moles_m2 > field.cells()[frozen].live_moles_m2);
+        budget[wet].soil_final = world.soil_water().unwrap().water(wet);
+        assert!(budget[wet].soil_balance_error().depth.abs() < 1e-14);
+        assert!(budget[wet].soil_balance_error().nutrient.abs() < 1e-14);
+        let mut residual = world.inventory();
+        residual.remove(opening);
+        assert!(residual.depth.abs() < 1e-9 && residual.nutrient.abs() < 1e-9);
+        assert_eq!(residual.salt, 0.0);
     }
 
     #[test]

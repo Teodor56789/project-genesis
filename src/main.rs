@@ -83,6 +83,7 @@ Run options
   --observe-precipitation  Save upper-air rain and snow arrivals from the last tick (new/bench)
   --soil-recharge       Hold infiltration in shallow soil before it reaches groundwater (new/bench)
   --frozen-soil         Freeze and thaw pore water and slow flow through icy soil (new/bench)
+  --soil-root-uptake    Let vegetation draw water and nutrients from shallow soil (new/bench)
   --climate-offset-k N  Shift founding and background temperature by -40 to 40 K (new/bench)
   --paired-reproduction  Require compatible local partners for offspring (new/bench)
   --shared-channel-flow  Limit combined flow at inset branches and confluences (new/bench)
@@ -404,6 +405,10 @@ impl Options {
                 options.processes.frozen_soil = true;
                 continue;
             }
+            if name == "--soil-root-uptake" && mode != "resume" {
+                options.processes.soil_root_uptake = true;
+                continue;
+            }
             if name == "--paired-reproduction" && mode != "resume" {
                 options.processes.paired_reproduction = true;
                 continue;
@@ -518,6 +523,7 @@ impl Options {
             if options.processes.atmosphere.is_none()
                 && !options.processes.volcanism
                 && !options.processes.vegetation
+                && !options.processes.soil_root_uptake
                 && !options.processes.plant_dispersal
                 && !options.processes.root_stability
                 && !options.processes.lava_flow

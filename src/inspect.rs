@@ -712,6 +712,11 @@ pub fn describe(world: &World) {
                 * area,
             cover.net_organic() * area
         );
+        if cover.has_soil_root_uptake() {
+            println!(
+                "Roots draw water and nutrients from shallow liquid soil and accessible groundwater."
+            );
+        }
     }
     if let Some(air) = world.atmosphere() {
         let dry = air.air_inventory();
@@ -1840,6 +1845,12 @@ fn ground_series_csv(
     if world.soil_water().is_some() {
         terms.extend(SOIL_BUDGET_TERMS);
     }
+    if world
+        .vegetation()
+        .is_some_and(|canopy| canopy.has_soil_root_uptake())
+    {
+        terms.push(("canopy_soil_exchange", |cell| cell.canopy_soil_exchange));
+    }
     let mut header = String::from(
         "start_tick,end_tick,min_x,min_y,max_x,max_y,cells,final_mean_ground_head_m,ground_rain_m3,cloud_precipitation_m3,falling_rain_evaporation_m3,surface_evaporation_m3",
     );
@@ -2197,6 +2208,9 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     let bank_storage = world.has_bank_storage();
     let nutrients = world.has_nutrient_cycle();
     let vegetation = world.vegetation().is_some();
+    let soil_root_uptake = world
+        .vegetation()
+        .is_some_and(|canopy| canopy.has_soil_root_uptake());
     let tides = world.offshore().is_some();
     let ice = world.ice().is_some();
     let snow = world.snow().is_some();
@@ -2270,6 +2284,12 @@ fn budget_csv(mut world: World) -> io::Result<()> {
     }
     if soil_ice {
         write!(out, "{SOIL_ICE_CSV_COLUMNS}")?;
+    }
+    if soil_root_uptake {
+        write!(
+            out,
+            ",canopy_soil_exchange_m3,canopy_soil_exchange_nutrient_kg"
+        )?;
     }
     if upper {
         write!(
@@ -2415,6 +2435,14 @@ fn budget_csv(mut world: World) -> io::Result<()> {
             for amount in soil_ice_depths(cell) {
                 write!(out, ",{:.12e}", amount * area)?;
             }
+        }
+        if soil_root_uptake {
+            write!(
+                out,
+                ",{:.12e},{:.12e}",
+                cell.canopy_soil_exchange.depth * area,
+                cell.canopy_soil_exchange.nutrient * area
+            )?;
         }
         if upper {
             for value in [

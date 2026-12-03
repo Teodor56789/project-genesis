@@ -14,6 +14,7 @@ pub struct CanopyField {
     pub(crate) cells: Vec<Canopy>,
     pub(crate) initial_organic: f64,
     pub(crate) dispersal: bool,
+    pub(crate) soil_root_uptake: bool,
 }
 
 impl CanopyField {
@@ -23,6 +24,7 @@ impl CanopyField {
             cells,
             initial_organic,
             dispersal: false,
+            soil_root_uptake: false,
         }
     }
 
@@ -32,6 +34,10 @@ impl CanopyField {
 
     pub fn has_dispersal(&self) -> bool {
         self.dispersal
+    }
+
+    pub fn has_soil_root_uptake(&self) -> bool {
+        self.soil_root_uptake
     }
 
     pub(crate) fn disperse(
