@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Experimental `--soil-root-uptake` lets the canopy use water and nutrients from the shallow liquid soil store.
+
 ## 1.0.1
 
 This release adds experimental snow, soil recharge, precipitation transport and viewer observations. Existing checkpoints remain readable. Saves using the new modes require an updated reader. The Windows ZIP contains the headless engine, and the native viewer is available separately as source.
@@ -29,7 +31,6 @@ This release adds experimental snow, soil recharge, precipitation transport and 
 - Experimental `--rain-wind-drift` moves liquid precipitation downwind before it lands. Storm traces and viewer observations use the destination cells.
 - `--rain-drop-diameter-um` varies representative raindrop size for evaporation and drift experiments and saves the choice with the world.
 - Experimental `--rain-drop-spectrum` tracks three liquid drop sizes with shared vapor exchange and size-dependent descent and drift.
-- Experimental `--soil-root-uptake` lets the canopy use water and nutrients from the shallow liquid soil store.
 
 ## 1.0.0
 
