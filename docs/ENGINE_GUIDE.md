@@ -683,7 +683,7 @@ The script keeps its run logs and final snapshot under **runs**. It compares uni
 
 Run `./scripts/package-windows.ps1` after verification to put the executable, the binary quick start, and the project license into a ZIP. The script writes the ZIP and its SHA-256 checksum to a new folder under `runs`.
 
-Run `./scripts/verify-package-windows.ps1 -Archive <path-to-zip>` to check the SHA-256 file, inspect the package contents, and run the Windows suite on a fresh extraction with only Windows system folders on the PATH. Use `-ExpectedVersion 1.0.0` to check the executable's release version. The verifier records the version, archive hash, and results under `runs`. This tests portability on the host running the audit.
+Run `./scripts/verify-package-windows.ps1 -Archive <path-to-zip>` to check the SHA-256 file, inspect the package contents, and run the Windows suite on a fresh extraction with only Windows system folders on the PATH. Use `-ExpectedVersion 1.0.1` to check the executable's release version. The verifier records the version, archive hash, and results under `runs`. This tests portability on the host running the audit.
 
 ## Report a simulation result
 

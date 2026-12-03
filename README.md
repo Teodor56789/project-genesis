@@ -24,7 +24,7 @@ cargo build --release --locked --offline
 cargo test --release --locked --offline
 ```
 
-The [engine guide](docs/ENGINE_GUIDE.md) covers the Windows GNU toolchain, viewer controls, experimental model flags, reproducible runs, and benchmarks. The [changelog](CHANGELOG.md) records what shipped in 1.0.0 and what is experimental on the main branch.
+The [engine guide](docs/ENGINE_GUIDE.md) covers the Windows GNU toolchain, viewer controls, experimental model flags, reproducible runs, and benchmarks. The [changelog](CHANGELOG.md) records each release and its experimental models.
 
 ## Report an issue
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.1
+
+This release adds experimental snow, soil recharge, precipitation transport and viewer observations. Existing checkpoints remain readable. Saves using the new modes require an updated reader. The Windows ZIP contains the headless engine, and the native viewer is available separately as source.
+
 - The native viewer adds textured terrain and rock strata, canopy-based trees, animated water, visible surface ice, and blue fill lighting for night snapshots.
 - Shorelines blend into the shallows and show animated foam. Exposed rock bands follow irregular layers.
 - Click the world in the viewer to inspect the selected cell. Use a screenshot command to capture a saved scene.
