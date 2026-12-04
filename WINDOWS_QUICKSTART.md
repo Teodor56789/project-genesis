@@ -19,7 +19,7 @@ At day 125 the far upstream cell at (0, 20) has about 14.7 mm of water, so the m
 .\genesis-engine.exe resume $world --ticks 96
 ```
 
-Keep the checkpoint if you want to continue later. For experimental weather, soil, and tracing commands, see the [Genesis Engine guide](https://github.com/Teodor56789/project-genesis/blob/v1.0.1/docs/ENGINE_GUIDE.md).
+Keep the checkpoint if you want to continue later. For experimental weather, soil, and tracing commands, see the [Genesis Engine guide](https://github.com/Teodor56789/project-genesis/blob/v1.0.2/docs/ENGINE_GUIDE.md).
 
 To examine the water cycle or stream flow without changing the save, export a CSV from the checkpoint.
 

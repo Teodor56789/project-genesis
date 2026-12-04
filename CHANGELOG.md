@@ -1,6 +1,8 @@
 # Genesis Engine changelog
 
-## Unreleased
+## 1.0.2
+
+This release connects the experimental vegetation model to shallow liquid soil and extends the water tracing commands to vegetated worlds. Existing checkpoints remain readable. Checkpoints created with shallow-root uptake require a reader that supports the new mode.
 
 - Experimental `--soil-root-uptake` lets the canopy use water and nutrients from the shallow liquid soil store.
 - Snowmelt and precipitation traces work in vegetated worlds and report tagged transpiration and water retained in net organic production.
