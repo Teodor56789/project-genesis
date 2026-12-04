@@ -1641,16 +1641,12 @@ fn water_trace_series_csv(
     y: RangeInclusive<usize>,
     precipitation: Option<PrecipitationTraceEvent>,
 ) -> io::Result<()> {
-    let (command, replay) = if precipitation.is_some() {
-        ("--precipitation-trace-series", "precipitation trace")
+    let vegetation = world.vegetation().is_some();
+    let replay = if precipitation.is_some() {
+        "precipitation trace"
     } else {
-        ("--snowmelt-series", "snowmelt replay")
+        "snowmelt replay"
     };
-    if world.vegetation().is_some() {
-        return Err(usage(&format!(
-            "{command} requires a world without vegetation"
-        )));
-    }
     let end = days
         .checked_mul(TICKS_PER_DAY)
         .and_then(|ticks| world.tick().checked_add(ticks))
@@ -1694,6 +1690,15 @@ fn water_trace_series_csv(
             ",event_start_tick,event_end_tick,event_phase,cumulative_tagged_rain_input_m3,cumulative_tagged_snow_input_m3"
         )?;
     }
+    if vegetation {
+        write!(
+            out,
+            concat!(
+                ",cumulative_transpired_m3,cumulative_canopy_retained_m3,",
+                "cumulative_canopy_uptake_from_soil_m3,cumulative_canopy_uptake_from_groundwater_m3"
+            )
+        )?;
+    }
     writeln!(out)?;
 
     let area = CELL_METRES.powi(2);
@@ -1732,6 +1737,16 @@ fn water_trace_series_csv(
                 event.phase_name(),
                 totals.input_rain_m * area,
                 totals.input_snow_m * area,
+            )?;
+        }
+        if vegetation {
+            write!(
+                out,
+                ",{:.12e},{:.12e},{:.12e},{:.12e}",
+                totals.transpired_m * area,
+                totals.canopy_retained_m * area,
+                totals.canopy_uptake_from_soil_m * area,
+                totals.canopy_uptake_from_groundwater_m * area,
             )?;
         }
         writeln!(out)?;

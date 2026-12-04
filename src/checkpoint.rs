@@ -2070,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn snowmelt_trace_recharges_groundwater_without_changing_checkpoint_bytes() {
+    fn snowmelt_trace_follows_recharge_and_vegetation_without_changing_checkpoint_bytes() {
         use crate::meltwater::{MeltwaterTrace, TraceStore};
         use crate::world::{GROUND, Processes, index};
 
@@ -2082,12 +2082,14 @@ mod tests {
                 frozen_soil: true,
                 snowpack: true,
                 ice: true,
+                soil_root_uptake: true,
                 ..Processes::default()
             },
         );
         let mut state = original.state().clone();
         let tile = original.terrain()[site];
         state.water[site][GROUND].depth = tile.storage_for_ground_head(tile.bed - 4.0);
+        state.vegetation.as_mut().unwrap().cells[site].live_moles_m2 = 4.0;
         state.snow.as_mut().unwrap().depth_m[site] = 0.02;
         state.snow.as_mut().unwrap().fallen_m = 0.02;
         state.heat.as_mut().unwrap().columns[site]

@@ -279,7 +279,7 @@ Use **--snowmelt-series DAYS MIN_X MIN_Y MAX_X MAX_Y** to trace the snow already
 & $engine inspect runs\snow-study.genesis --snowmelt-series 10 0 15 15 25 | Set-Content runs\snowmelt.csv
 ```
 
-Only the snow in the source rectangle is tagged, and the report counts its destinations across the whole map. Evaporation and offshore export end the tag's path. The balance compares tagged water still on the map plus those exits against the initial pack. Cumulative routing and recharge measure passages and can count the same water more than once. The initial tracer requires a snowpack-enabled save without vegetation, whose water uptake and return are outside the current tracer budget.
+Only the snow in the source rectangle is tagged, and the report counts its destinations across the whole map. Use a snowpack-enabled save. Evaporation, offshore export and net organic production end the tag's path. The balance compares tagged water still on the map plus those exits against the initial pack. Cumulative routing and recharge measure passages and can count the same water more than once.
 
 `first_groundwater_m3` counts tagged water the first time it enters groundwater anywhere in the map. `first_groundwater_via_soil_m3` gives the portion that first entered from shallow soil. The total that reached groundwater, the water still on the map awaiting first arrival, and the exits before first arrival sum to the opening tagged volume. The first-arrival balance reports the residual of that sum.
 
@@ -289,7 +289,9 @@ Use **--precipitation-trace-series DAYS START_TICK END_TICK rain|snow|both MIN_X
 & $engine inspect runs\snow-study.genesis --precipitation-trace-series 4 768 864 both 20 16 29 26 | Set-Content runs\storm-trace.csv
 ```
 
-The engine tags water at arrival in the surface liquid or snowpack, after in-flight phase changes and vapor losses. The opening tick shown for each step determines whether the arrival is inside the window. An earlier cloud release can therefore arrive during the window. Local lower-air condensation is outside the upper-air source. Select a save with upper-air precipitation enabled and without vegetation. `cumulative_tagged_rain_input_m3` and `cumulative_tagged_snow_input_m3` accumulate the admitted volumes and supply the denominator for first-arrival fractions. An evaporated parcel ends its tracked path. A later arrival during the window is a new admission, even if some of that water previously evaporated.
+The engine tags water at arrival in the surface liquid or snowpack, after in-flight phase changes and vapor losses. The opening tick shown for each step determines whether the arrival is inside the window. An earlier cloud release can therefore arrive during the window. Local lower-air condensation is outside the upper-air source. Select a save with upper-air precipitation enabled. `cumulative_tagged_rain_input_m3` and `cumulative_tagged_snow_input_m3` accumulate the admitted volumes and supply the denominator for first-arrival fractions. An evaporated parcel ends its tracked path. A later arrival during the window is a new admission, even if some of that water previously evaporated.
+
+Both reports append `cumulative_transpired_m3` and `cumulative_canopy_retained_m3` for worlds with vegetation. Transpiration is part of `cumulative_evaporated_m3`. Water converted into net organic production is a cumulative exit in the balance. `cumulative_canopy_uptake_from_soil_m3` and `cumulative_canopy_uptake_from_groundwater_m3` break down the same withdrawals by their source. Water released by decomposition offsets canopy demand during that step, and the diagnostic ends tracking at net incorporation into biomass or at the first return to vapor.
 
 ### Optional nutrient cycle
 

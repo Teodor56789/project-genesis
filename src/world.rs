@@ -1641,9 +1641,9 @@ impl World {
     }
 
     /// Replay one day with a water tracer initialized for this world.
-    /// Returns false if the world uses vegetation or cannot advance a full day.
+    /// Returns false if the world cannot advance a full day.
     pub fn advance_meltwater_day(&mut self, trace: &mut MeltwaterTrace) -> bool {
-        if self.vegetation().is_some() || self.tick().checked_add(TICKS_PER_DAY).is_none() {
+        if self.tick().checked_add(TICKS_PER_DAY).is_none() {
             return false;
         }
         for _ in 0..TICKS_PER_DAY {
@@ -1798,8 +1798,8 @@ impl World {
         self.state.tick += 1;
         if self.state.tick.is_multiple_of(TICKS_PER_DAY) {
             self.advance_geology();
-            self.advance_slopes::<RECORD, TRACE>(budget, trace);
-            self.advance_canopy::<RECORD>(budget);
+            self.advance_slopes::<RECORD, TRACE>(budget, trace.as_deref_mut());
+            self.advance_canopy::<RECORD>(budget, trace);
         }
         self.advance_lava();
     }
@@ -2083,7 +2083,11 @@ impl World {
         self.terrain = terrain_from_state(&self.state);
     }
 
-    fn advance_canopy<const RECORD: bool>(&mut self, budget: &mut [CellBudget]) {
+    fn advance_canopy<const RECORD: bool>(
+        &mut self,
+        budget: &mut [CellBudget],
+        mut trace: Option<&mut MeltwaterTrace>,
+    ) {
         let Some(vegetation) = &mut self.state.vegetation else {
             return;
         };
@@ -2161,6 +2165,13 @@ impl World {
                 salt: 0.0,
                 nutrient: -net * NUTRIENT_KG_PER_MOL,
             };
+            // Only net withdrawal comes from the opening liquid stores. When litter
+            // releases water, it offsets some or all of the canopy's liquid demand.
+            let vapor_fraction = if trace.is_some() && root_exchange.depth < 0.0 {
+                (transpired / -root_exchange.depth).min(1.0)
+            } else {
+                0.0
+            };
             if let Some(soil) = soil_cell {
                 let exchange = Water {
                     depth: split_root_withdrawal(
@@ -2175,6 +2186,14 @@ impl World {
                         supply.nutrient,
                     ),
                 };
+                if let Some(trace) = trace.as_deref_mut().filter(|_| exchange.depth < 0.0) {
+                    trace.root_withdrawal(
+                        (i, TraceStore::Soil),
+                        -exchange.depth,
+                        soil.water.depth,
+                        vapor_fraction,
+                    );
+                }
                 soil.water.add(exchange);
                 root_exchange.remove(exchange);
                 if RECORD {
@@ -2183,6 +2202,14 @@ impl World {
             }
             root_exchange.depth = root_exchange.depth.max(-stores[GROUND].depth);
             root_exchange.nutrient = root_exchange.nutrient.max(-stores[GROUND].nutrient);
+            if let Some(trace) = trace.as_deref_mut().filter(|_| root_exchange.depth < 0.0) {
+                trace.root_withdrawal(
+                    (i, TraceStore::Ground),
+                    -root_exchange.depth,
+                    stores[GROUND].depth,
+                    vapor_fraction,
+                );
+            }
             stores[GROUND].add(root_exchange);
             stores[AIR].depth += transpired;
             if let Some(heat) = &mut self.state.heat {
@@ -4049,9 +4076,10 @@ mod tests {
         );
         let wet = index(14, 17);
         let frozen = index(14, 7);
+        let saline = index(15, 17);
         let canopy = world.state.vegetation.as_mut().unwrap();
         canopy.cells.fill(Canopy::default());
-        for i in [wet, frozen] {
+        for i in [wet, frozen, saline] {
             canopy.cells[i].live_moles_m2 = 4.0;
             let tile = world.terrain[i];
             world.state.water[i][GROUND].depth = tile.storage_for_ground_head(tile.bed - 4.0);
@@ -4065,11 +4093,15 @@ mod tests {
             nutrient: 0.03,
         };
         soil.cells[frozen].ice_m = 0.015;
+        soil.cells[saline].water = Water {
+            salt: 0.015 * 25.0,
+            ..soil.cells[wet].water
+        };
         let opening = world.inventory();
         let old_soil = world.soil_water().unwrap().water(wet);
         let mut budget = vec![CellBudget::default(); CELLS];
         budget[wet].soil_initial = old_soil;
-        world.advance_canopy::<true>(&mut budget);
+        world.advance_canopy::<true>(&mut budget, None);
         let moved = budget[wet].canopy_soil_exchange;
         assert!(moved.depth < 0.0 && moved.nutrient < 0.0);
         assert_eq!(moved.salt, 0.0);
@@ -4077,6 +4109,8 @@ mod tests {
         assert_eq!(world.soil_water().unwrap().ice(frozen), 0.015);
         let field = world.vegetation().unwrap();
         assert!(field.cells()[wet].live_moles_m2 > field.cells()[frozen].live_moles_m2);
+        assert!(field.cells()[wet].live_moles_m2 > field.cells()[saline].live_moles_m2);
+        assert!(moved.depth < budget[saline].canopy_soil_exchange.depth);
         budget[wet].soil_final = world.soil_water().unwrap().water(wet);
         assert!(budget[wet].soil_balance_error().depth.abs() < 1e-14);
         assert!(budget[wet].soil_balance_error().nutrient.abs() < 1e-14);
@@ -4084,6 +4118,91 @@ mod tests {
         residual.remove(opening);
         assert!(residual.depth.abs() < 1e-9 && residual.nutrient.abs() < 1e-9);
         assert_eq!(residual.salt, 0.0);
+    }
+
+    #[test]
+    fn roots_trace_net_water_from_both_stores_without_counting_first_arrival_twice() {
+        let mut world = World::with_processes(
+            42,
+            false,
+            Processes {
+                soil_root_uptake: true,
+                snowpack: true,
+                ..Processes::default()
+            },
+        );
+        let site = index(14, 17);
+        let tile = world.terrain[site];
+        let ground_depth = tile.storage_for_ground_head(tile.bed - 0.2);
+        world.state.water[site][GROUND] = Water {
+            depth: ground_depth,
+            nutrient: 0.03,
+            ..Water::default()
+        };
+        world.state.water[site][SURFACE] = Water::default();
+        world.state.water[site][AIR] = Water::default();
+        world.state.soil_water.as_mut().unwrap().cells[site].water = Water {
+            depth: 0.015,
+            nutrient: 0.03,
+            ..Water::default()
+        };
+        world.state.vegetation.as_mut().unwrap().cells[site].live_moles_m2 = 4.0;
+        let pack = world.state.snow.as_mut().unwrap();
+        pack.receive_solid(site, 0.02);
+        let mut trace = MeltwaterTrace::from_snow(&world, 14..=14, 17..=17).unwrap();
+        let snow = (site, TraceStore::Snow);
+        trace.transfer(snow, (site, TraceStore::Soil), 0.01, 0.02);
+        trace.transfer(snow, (site, TraceStore::Ground), 0.01, 0.01);
+
+        let mut budget = vec![CellBudget::default(); CELLS];
+        world.advance_canopy::<true>(&mut budget, Some(&mut trace));
+        let flux = &budget[site];
+        let soil_tag = -flux.canopy_soil_exchange.depth * (0.01 / 0.015);
+        let ground_tag = -flux.canopy_ground_exchange.depth * (0.01 / ground_depth);
+        let root_water = -(flux.canopy_soil_exchange.depth + flux.canopy_ground_exchange.depth);
+        let vapor_fraction = flux.transpiration_depth / root_water;
+        assert!(soil_tag > 0.0 && ground_tag > 0.0);
+        assert!((0.0..1.0).contains(&vapor_fraction) && vapor_fraction > 0.0);
+        let totals = trace.totals();
+        assert!((totals.canopy_uptake_from_soil_m - soil_tag).abs() < 1e-14);
+        assert!((totals.canopy_uptake_from_groundwater_m - ground_tag).abs() < 1e-14);
+        assert!((totals.transpired_m - (soil_tag + ground_tag) * vapor_fraction).abs() < 1e-14);
+        assert!(
+            (totals.canopy_retained_m - (soil_tag + ground_tag) * (1.0 - vapor_fraction)).abs()
+                < 1e-14
+        );
+        assert!((totals.first_groundwater_exit_m - soil_tag).abs() < 1e-14);
+        assert_eq!(totals.first_groundwater_m, 0.01);
+        assert!(totals.balance_error_m.abs() < 1e-14);
+        assert!(totals.first_groundwater_balance_error_m.abs() < 1e-14);
+        assert!(trace.is_within_water_inventory(&world));
+
+        // With nutrient limitation and some litter, net uptake only supplies vapor.
+        world.state.water[site][GROUND].nutrient = 0.0;
+        world.state.soil_water.as_mut().unwrap().cells[site]
+            .water
+            .nutrient = 0.0;
+        world.advance_canopy::<false>(&mut [], Some(&mut trace));
+        let decomposing = trace.totals();
+        assert!(decomposing.transpired_m > totals.transpired_m);
+        assert_eq!(decomposing.canopy_retained_m, totals.canopy_retained_m);
+
+        // Enough litter can supply the transpiration flux and return water to the soil system.
+        world.state.water[site][GROUND].nutrient = 0.0;
+        world.state.vegetation.as_mut().unwrap().cells[site].litter_moles_m2 = 100_000.0;
+        budget[site] = CellBudget::default();
+        world.advance_canopy::<true>(&mut budget, Some(&mut trace));
+        assert!(budget[site].transpiration_depth > 0.0);
+        assert!(budget[site].canopy_ground_exchange.depth > 0.0);
+        let recycling = trace.totals();
+        assert_eq!(recycling.transpired_m, decomposing.transpired_m);
+        assert_eq!(recycling.canopy_retained_m, decomposing.canopy_retained_m);
+        assert_eq!(
+            recycling.first_groundwater_exit_m,
+            decomposing.first_groundwater_exit_m
+        );
+        assert!(recycling.balance_error_m.abs() < 1e-14);
+        assert!(trace.is_within_water_inventory(&world));
     }
 
     #[test]
@@ -4113,7 +4232,7 @@ mod tests {
         let before = world.inventory();
         let initial_gases = world.atmosphere().unwrap().inventory();
         for _ in 0..55 {
-            world.advance_canopy::<false>(&mut []);
+            world.advance_canopy::<false>(&mut [], None);
         }
         let field = world.vegetation().unwrap();
         assert!(field.cells()[wet].cover() > 0.25);

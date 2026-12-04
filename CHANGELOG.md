@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Experimental `--soil-root-uptake` lets the canopy use water and nutrients from the shallow liquid soil store.
+- Snowmelt and precipitation traces work in vegetated worlds and report tagged transpiration and water retained in net organic production.
 
 ## 1.0.1
 

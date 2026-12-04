@@ -86,6 +86,14 @@ pub struct MeltwaterTotals {
     pub input_snow_m: f64,
     /// Cumulative first exit to atmospheric vapor.
     pub evaporated_m: f64,
+    /// Part of the vapor exit supplied by net withdrawal through roots.
+    pub transpired_m: f64,
+    /// Cumulative exit into net organic production.
+    pub canopy_retained_m: f64,
+    /// Cumulative net withdrawal by roots from shallow liquid soil.
+    pub canopy_uptake_from_soil_m: f64,
+    /// Cumulative net withdrawal by roots from groundwater.
+    pub canopy_uptake_from_groundwater_m: f64,
     /// Cumulative first exit across the offshore boundary.
     pub offshore_m: f64,
     /// Gross tagged transfers from shallow soil to the aquifer.
@@ -99,7 +107,7 @@ pub struct MeltwaterTotals {
     pub first_groundwater_via_soil_m: f64,
     /// Resident tagged water that has yet to reach the aquifer.
     pub waiting_for_groundwater_m: f64,
-    /// Vapor and offshore terminal exits before a first aquifer arrival.
+    /// Vapor, net organic production and offshore exits before first aquifer arrival.
     pub first_groundwater_exit_m: f64,
     pub first_groundwater_balance_error_m: f64,
 }
@@ -113,6 +121,10 @@ pub struct MeltwaterTrace {
     input_rain_m: f64,
     input_snow_m: f64,
     evaporated_m: f64,
+    transpired_m: f64,
+    canopy_retained_m: f64,
+    canopy_uptake_from_soil_m: f64,
+    canopy_uptake_from_groundwater_m: f64,
     offshore_m: f64,
     soil_recharge_m: f64,
     surface_routing_m: f64,
@@ -174,6 +186,10 @@ impl MeltwaterTrace {
             input_rain_m: 0.0,
             input_snow_m: 0.0,
             evaporated_m: 0.0,
+            transpired_m: 0.0,
+            canopy_retained_m: 0.0,
+            canopy_uptake_from_soil_m: 0.0,
+            canopy_uptake_from_groundwater_m: 0.0,
             offshore_m: 0.0,
             soil_recharge_m: 0.0,
             surface_routing_m: 0.0,
@@ -228,10 +244,17 @@ impl MeltwaterTrace {
             input_rain_m: self.input_rain_m,
             input_snow_m: self.input_snow_m,
             evaporated_m: self.evaporated_m,
+            transpired_m: self.transpired_m,
+            canopy_retained_m: self.canopy_retained_m,
+            canopy_uptake_from_soil_m: self.canopy_uptake_from_soil_m,
+            canopy_uptake_from_groundwater_m: self.canopy_uptake_from_groundwater_m,
             offshore_m: self.offshore_m,
             soil_recharge_m: self.soil_recharge_m,
             surface_routing_m: self.surface_routing_m,
-            balance_error_m: stores_m.iter().sum::<f64>() + self.evaporated_m + self.offshore_m
+            balance_error_m: stores_m.iter().sum::<f64>()
+                + self.evaporated_m
+                + self.offshore_m
+                + self.canopy_retained_m
                 - supplied_m,
             first_groundwater_m: self.first_groundwater_m,
             first_groundwater_via_soil_m: self.first_groundwater_via_soil_m,
@@ -292,6 +315,27 @@ impl MeltwaterTrace {
     pub(crate) fn evaporate(&mut self, cell: usize, depth: f64, donor_depth: f64) {
         let amount = self.remove((cell, TraceStore::Surface), depth, donor_depth);
         self.evaporated_m += amount.depth_m;
+        self.first_groundwater_exit_m += amount.waiting_m;
+    }
+
+    pub(crate) fn root_withdrawal(
+        &mut self,
+        from: Location,
+        depth: f64,
+        donor_depth: f64,
+        vapor_fraction: f64,
+    ) {
+        debug_assert!(matches!(from.1, TraceStore::Soil | TraceStore::Ground));
+        let amount = self.remove(from, depth, donor_depth);
+        if from.1 == TraceStore::Soil {
+            self.canopy_uptake_from_soil_m += amount.depth_m;
+        } else {
+            self.canopy_uptake_from_groundwater_m += amount.depth_m;
+        }
+        let vapor = amount.depth_m * vapor_fraction;
+        self.evaporated_m += vapor;
+        self.transpired_m += vapor;
+        self.canopy_retained_m += amount.depth_m - vapor;
         self.first_groundwater_exit_m += amount.waiting_m;
     }
 
